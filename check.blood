@@ -104,6 +104,7 @@ priv fn next_picks(mut m: M) -> bool {
 
 priv fn explore(files: Vec<(str, str)>, cfg: Config, mut out: str) -> Outcome fails { Fault } {
     let g = add_file(Prog.new(), PRELUDE, "prelude")?
+    let own = g.nodes.len() - 1
     for f in files { g = add_file(move g, f.1, f.0)? }
     let init: u64 = 0
     for d in g.model { if g.nodes[d].k == K.Fn && last_of(g.nodes[d].s) == "init" { init = d } }
@@ -168,7 +169,7 @@ priv fn explore(files: Vec<(str, str)>, cfg: Config, mut out: str) -> Outcome fa
                         }
                         if why != "" {
                             out.push("FAIL  $how $why\n\n${trace(g, found, next, .None)}")
-                            out.push("\nThe last state is where it fails. ${found.len()} states found before stopping.\n")
+                            out.push("\nThe last state is where it fails. ${found.len()} states found before stopping.\n${notes(g, m, own, false)}")
                             return Outcome { status: 12, text: out.clone() }
                         }
                         if !entries[e].rule && outs.len() > 0 {
@@ -191,7 +192,7 @@ priv fn explore(files: Vec<(str, str)>, cfg: Config, mut out: str) -> Outcome fa
             }
         }
         if cfg.deadlock && !moved {
-            out.push("FAIL  deadlock: no action changes the last state\n\n${trace(g, found, next, .None)}")
+            out.push("FAIL  deadlock: no action changes the last state\n\n${trace(g, found, next, .None)}${notes(g, m, own, false)}")
             return Outcome { status: 11, text: out.clone() }
         }
         next += 1
@@ -200,10 +201,12 @@ priv fn explore(files: Vec<(str, str)>, cfg: Config, mut out: str) -> Outcome fa
         if !entries[e].rule && !ran.contains(e) { out.push("note: ${last_of(entries[e].name)} never changed any state\n") }
     }
     for f in failures.items_view() { out.push("note: $f in some state\n") }
+    out.push(notes(g, m, own, true))
     if skipped > 0 { out.push("note: $skipped functions were skipped, so this run says nothing about them\n") }
     let depth: u64 = 0
     for f in found { depth = std.num.max(depth, f.depth) }
     out.push("PASS  ${found.len()} states, $steps steps, depth $depth\n")
+    if steps == 0 { out.push("WARNING  nothing was explored: no action changed any state, so only the start was checked\n") }
     Outcome { status: 0, text: out.clone() }
 }
 

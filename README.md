@@ -64,7 +64,13 @@ Give the model the same `namespace` as the code to reach its private functions. 
 // tla-any Sys.recv = 4 | 0 | fail std.os.Errno { code: 11 }
 ```
 
-A pass is only as good as these answers.
+A pass is only as good as these answers, so the report points out the risky ones. These notes don't change the exit status:
+
+- a name with one answer that was called with different arguments. Its result can't depend on them, so list more answers or add the real code. Only simple arguments are compared, not those that call your functions;
+- a name that was never called, such as a typo;
+- a name that replaces code in the files given.
+
+`WARNING  nothing was explored` after a pass means that no action changed any state.
 
 | Option | Effect |
 |---|---|

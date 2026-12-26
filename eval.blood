@@ -35,6 +35,10 @@ pub struct M {
     pub counts: Vec<u64> = []
     pub told: Vec<str> = []
     asked: u64 = 0
+    /// What the outside calls of the whole search looked like, for the notes.
+    pub heard: Vec<Heard> = []
+    /// This machine only reads the arguments of an outside call.
+    peeking: bool = false
 }
 
 pub fn M.new() -> M { M { val: unit() } }
@@ -61,7 +65,7 @@ priv fn M.open(mut m: M, parent: u64) -> u64 {
 }
 
 /// Drops the scopes from `env` on.
-priv fn M.shut(mut m: M, env: u64) { while m.scopes.len() > env { let _ = try m.scopes.pop() } }
+fn M.shut(mut m: M, env: u64) { while m.scopes.len() > env { let _ = try m.scopes.pop() } }
 
 priv fn M.define(mut m: M, env: u64, name: str, move v: V) {
     m.scopes[env].names.push(name.clone())
@@ -476,6 +480,7 @@ priv fn M.arg(mut m: M, g: Prog, n: u64, env: u64) -> (V, Option<Place>) fails {
 /// Runs the function at `d`. Its `mut` parameters end up in `outs`, by position.
 pub fn invoke(g: Prog, mut m: M, d: u64, args: Vec<V>, up: u64, mut outs: Vec<V>) -> V fails { Fault } {
     let line = g.nodes[d].line
+    if m.peeking { fail unsupported(line, "this argument is not read") }
     if m.depth >= MAX_DEPTH { fail unsupported(line, "calls nest more than $MAX_DEPTH deep") }
     let kids = g.nodes[d].kids.clone()
     if kids.len() != args.len() && g.nodes[d].k == K.Fn { fail unsupported(line, "`${g.nodes[d].s}` takes ${kids.len()} arguments, not ${args.len()}") }
@@ -571,6 +576,7 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     m.steps += 1
     let line = g.nodes[n].line
     if m.steps > MAX_STEPS { fail unsupported(line, "one call ran more than $MAX_STEPS steps: is this loop endless?") }
+    if m.peeking && !may_peek(g, n) { fail unsupported(line, "this argument is not read") }
     let a = g.nodes[n].a
     let b = g.nodes[n].b
     match g.nodes[n].k {
@@ -917,7 +923,10 @@ priv fn root_of(s: str) -> str from {} {
 }
 
 priv fn global(g: Prog, mut m: M, name: str, line: u64) -> V fails { Fault } {
-    if g.any.lookup(name) is .Some(q) { return outside(g, mut m, name, q)? }
+    if g.any.lookup(name) is .Some(q) {
+        m.hear(g, name, q, [], NO_SCOPE)
+        return outside(g, mut m, name, q)?
+    }
     if resolve(g, m.ns, name) is .Some(d) {
         if g.nodes[d].k == K.Const { return constant(g, mut m, d)? }
         if g.nodes[d].k == K.Fn { return V { k: .Fn, n: d, t: NO_SCOPE } }
@@ -981,6 +990,7 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     let local = name != "" && m.lookup(env, root_of(name)).is_some()
     if name != "" && !local {
         if g.any.lookup(name) is .Some(q) {
+            m.hear(g, name, q, kids, env)
             return outside(g, mut m, name, q)?
         }
         if resolve(g, m.ns, name) is .Some(d) {
