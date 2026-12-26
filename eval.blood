@@ -112,6 +112,10 @@ pub fn typed(g: Prog, move v: V, t: u64) -> V {
         return v
     }
     let kids = g.nodes[t].kids.clone()
+    // A `str` given as `[u8]` lends its bytes.
+    if v.k == VK.Str && name == "Vec" && kids.len() == 1 {
+        if g.nodes[kids[0]].s == "u8" { return byte_list(std.bytes.of_str(v.s)) }
+    }
     if v.k == VK.Tup {
         for i in 0..v.kids.len() {
             if i < kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), kids[i]) }
@@ -626,6 +630,8 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
                 return int(v.s, wrap(v.s, ~v.n))
             }
             if g.nodes[n].s == "~" { return int(v.s, wrap(v.s, ~v.n)) }
+            // The most negative `i64` is written as a minus before a number that doesn't fit.
+            if g.nodes[a].k == K.Int && signed(v.s) && v.n == 1 << 63 { return v }
             arith("-", int(v.s, 0), v, line)?
         }
         .Bin => {
@@ -978,7 +984,7 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     let a = g.nodes[n].a
     let kids = g.nodes[n].kids.clone()
     let name = node_path(g, a) ?? ""
-    let local = name != "" && m.lookup(env, root_of(name)).is_some()
+    let local = name != "" && (m.lookup(env, root_of(name)).is_some() || on_constant(g, m.ns, name))
     if name != "" && !local {
         if g.any.lookup(name) is .Some(q) {
             return outside(g, mut m, name, q)?
@@ -1023,6 +1029,16 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     let args: Vec<V> = []
     for k in kids { args.push(eval(g, mut m, k, env)?) }
     apply(g, mut m, f, args, line)?
+}
+
+/// Whether `name` is a method called on a constant, such as `LIMIT.to_u8` or `std.u64.MAX.to_u8`.
+priv fn on_constant(g: Prog, ns: str, name: str) -> bool {
+    let f = last_of(name)
+    if f.len() == name.len() || resolve(g, ns, name).is_some() { return false }
+    let owner = name[..name.len() - f.len() - 1].clone()
+    if resolve(g, ns, owner) is .Some(d) { return g.nodes[d].k == K.Const }
+    let c = last_of(owner)
+    (c == "MAX" || c == "MIN") && owner.len() > c.len() && is_int(last_of(owner[..owner.len() - c.len() - 1]))
 }
 
 priv fn is_variant(g: Prog, ns: str, name: str) -> bool {

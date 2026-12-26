@@ -27,7 +27,7 @@ struct Found {
 }
 
 /// Definitions of `std` that code under test often names.
-const PRELUDE: str = "namespace std\npub struct NotFound {}\npub struct Overflow {}\npub struct Malformed {}\nnamespace std.os\npub struct Errno { code: i32 }\npub const EINTR: i32 = 4\npub const EAGAIN: i32 = 11\nnamespace std.sys\npub struct Token { raw: u64 }\npub struct PollEvent { token: Token, readable: bool = false, writable: bool = false, hangup: bool = false, error: bool = false }\npub struct SpawnStatus { value: i32 }\npub struct IoError { path: str = \"\", kind: str = \"\" }\n"
+const PRELUDE: str = "namespace std\npub struct NotFound {}\npub struct Overflow {}\npub struct DivByZero {}\npub struct Malformed { at: u64 }\nnamespace std.bytes\npub struct Span { off: u32, len: u32 }\nnamespace std.os\npub struct Errno { code: i32 }\npub const EINTR: i32 = 4\npub const EAGAIN: i32 = 11\nnamespace std.sys\npub struct Token { raw: u64 }\npub struct PollEvent { token: Token, readable: bool = false, writable: bool = false, hangup: bool = false, error: bool = false }\npub struct SpawnStatus { value: i32 }\npub struct IoError { path: str = \"\", kind: str = \"\" }\n"
 
 /// Checks the last file. The files before it are the code it calls.
 pub fn check(files: Vec<(str, str)>, cfg: Config) -> Outcome {

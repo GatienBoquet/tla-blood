@@ -6,36 +6,31 @@ priv fn count_of(n: u64) -> V { int("u64", n) }
 
 /// The `NotFound` failure of `Vec.pop` and friends.
 priv fn missing(mut m: M) -> Fault {
-    m.val = V { k: .Rec, s: "std.NotFound" }
-    Fault { why: .Raised }
-}
-
-priv fn overflow(mut m: M) -> Fault {
-    m.val = V { k: .Rec, s: "std.Overflow" }
-    Fault { why: .Raised }
+    failing(mut m, "std.NotFound")
 }
 
 /// Functions of `std` that take no receiver, and `Type.method(x)` written out.
 fn static_call(g: Prog, mut m: M, name: str, args: Vec<V>, home: Option<Place>, line: u64) -> Option<V> fails { Fault } {
     let f = last_of(name)
     let owner = if f.len() == name.len() { "" } else { last_of(name[..name.len() - f.len() - 1]) }
+    // `num.min` without `std.` is somebody else's function.
+    let part = if name == "std.$owner.$f" { owner.clone() } else { "" }
     if f == "new" || f == "with_capacity" || f == "new_linear" {
         if owner == "Vec" || owner == "Bytes" { return .Some(list([])) }
         if owner == "Set" { return .Some(V { k: .Set }) }
         if owner == "Map" || owner == "OrderedMap" { return .Some(V { k: .Map }) }
         if owner == "Box" && args.len() == 1 { return .Some(args[0].clone()) }
     }
-    if (f == "filled" || f == "zeroed") && args.len() > 0 {
+    if (owner == "Vec" && f == "filled" && args.len() == 2) || (owner == "Bytes" && f == "zeroed" && args.len() == 1) {
+        if args[0].n > MAX_ITEMS { fail unsupported(line, "`$name` of more than $MAX_ITEMS items") }
         let kids: Vec<V> = []
         for _ in 0..args[0].n { kids.push(if args.len() > 1 { args[1].clone() } else { int("u8", 0) }) }
         return .Some(list(move kids))
     }
-    if owner == "num" && (f == "min" || f == "max") && args.len() == 2 {
-        let t = if args[0].s != "" { args[0].s.clone() } else { args[1].s.clone() }
-        let less = order(int(t, args[0].n), int(t, args[1].n)) < 0
-        return .Some(int(t, if less == (f == "min") { args[0].n } else { args[1].n }))
-    }
-    if owner == "mem" && (f == "take" || f == "replace") {
+    if owner == "Bytes" && f == "from_vec" && args.len() == 1 { return .Some(args[0].clone()) }
+    if part == "num" { return num_call(mut m, f, args, line)? }
+    if part == "bytes" { return bytes_call(mut m, f, args, line)? }
+    if part == "mem" && (f == "take" || f == "replace") {
         let .Some(p) = home else { fail unsupported(line, "`$name` needs a variable") }
         let old = args[0].clone()
         let new = if args.len() > 1 { args[1].clone() } else if old.k == VK.Case { none() } else { V { k: old.k, s: if old.k == VK.Int { old.s.clone() } else { "" } } }
@@ -43,26 +38,22 @@ fn static_call(g: Prog, mut m: M, name: str, args: Vec<V>, home: Option<Place>, 
         write_home(g, mut m, p, move new)
         return .Some(old)
     }
-    if owner == "bytes" && f == "load_u32_le" && args.len() == 2 {
-        let v: u64 = 0
-        for k in 0..4 {
-            let i = args[1].n + k
-            if i >= args[0].kids.len() { fail trap(line, "bounds_check: byte $i of ${args[0].kids.len()}") }
-            v = v | (args[0].kids[i].n << (8 * k))
-        }
-        return .Some(int("u32", v))
-    }
-    if owner == "text" && f == "join" {
+    if part == "text" && f == "join" && args.len() == 2 {
         let parts: Vec<str> = []
         for x in args[0].kids { parts.push(x.s.clone()) }
         return .Some(string(std.text.join(parts, args[1].s)))
     }
+    if part == "text" {
+        if text_call(mut m, f, args, line)? is .Some(v) { return .Some(v.clone()) }
+        if f == "parse_u64" || f == "parse_i64" { return num_call(mut m, f, args, line)? }
+    }
     if f == "dbg" && args.len() == 1 { return .Some(args[0].clone()) }
     for t in "Vec Option Result Map Set Bytes str u64 i64 u32 i32 u8 i8 u16 i16".split(" ") {
-        if owner == t && args.len() > 0 {
+        if (owner == t || t == "str" && part == "text" && args.len() > 0 && args[0].k == VK.Str) && args.len() > 0 {
             let rest: Vec<V> = []
             for i in 1..args.len() { rest.push(args[i].clone()) }
             let me = args[0].clone()
+            if me.k == VK.Int && me.s == "" && is_int(t) { me.s = t.clone() }
             let out = method(g, mut m, mut me, f, rest, line)?
             if home is .Some(p) { if !same(me, args[0]) { write_home(g, mut m, p, move me) } }
             return .Some(out)
@@ -76,10 +67,10 @@ fn method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64) -> V fa
     if args.len() == 0 {
         for w in "clone to_owned view_of as_str move view get_ref to_vec share items_view as_view".split(" ") { if w == f { return me.clone() } }
     }
-    if f == "eq" && args.len() == 1 { return boolean(same(me, args[0])) }
+    if f == "eq" && args.len() == 1 && args[0].k == me.k { return boolean(same(me, args[0])) }
     match me.k {
         .Int => int_method(mut m, me, f, args, line)?
-        .Str => str_method(g, mut me, f, args, line)?
+        .Str => str_method(g, mut m, mut me, f, args, line)?
         .Vec => vec_method(g, mut m, mut me, f, args, line)?
         .Set | .Map => table_method(g, mut m, mut me, f, args, line)?
         .Case => case_method(g, mut m, me, f, args, line)?
@@ -92,7 +83,8 @@ priv fn int_method(mut m: M, me: V, f: str, args: Vec<V>, line: u64) -> V fails 
         let t = f[3..].clone()
         return int(t, wrap(t, me.n))
     }
-    if args.len() == 1 {
+    if bits_call(me, f, args, line)? is .Some(v) { return v.clone() }
+    if args.len() == 1 && args[0].k == VK.Int {
         let b = args[0].clone()
         let t = if me.s != "" { me.s.clone() } else { b.s.clone() }
         if f == "cmp" { return case(if order(me, b) < 0 { "Less" } else if me.n == b.n { "Equal" } else { "Greater" }, []) }
@@ -106,9 +98,15 @@ priv fn int_method(mut m: M, me: V, f: str, args: Vec<V>, line: u64) -> V fails 
             if op == "" { break }
             let got: Result<V, Fault> = try arith(op, me, b, line)
             if got is .Ok(v) { return v.clone() }
-            if how == "checked" { fail overflow(mut m) }
+            if how == "checked" { fail failing(mut m, if op == "/" && b.n == 0 { "std.DivByZero" } else { "std.Overflow" }) }
             if how == "saturating" && !signed(t) {
                 return int(t, if op == "-" { 0 } else if width(t) == 64 { std.u64.MAX } else { (1 << width(t)) - 1 })
+            }
+            if how == "saturating" && t != "" && op != "/" {
+                let less = b.n.to_i64() < 0
+                let down = if op == "+" { less } else if op == "-" { !less } else { less != (me.n.to_i64() < 0) }
+                let top: u64 = 1 << (width(t) - 1)
+                return int(t, if down { wrap(t, top) } else { top - 1 })
             }
             if how == "wrapping" && op != "/" {
                 return int(t, wrap(t, if op == "+" { me.n.wrapping_add(b.n) } else if op == "-" { me.n.wrapping_sub(b.n) } else { me.n.wrapping_mul(b.n) }))
@@ -118,16 +116,27 @@ priv fn int_method(mut m: M, me: V, f: str, args: Vec<V>, line: u64) -> V fails 
     fail unsupported(line, "the integer method `$f`")
 }
 
-priv fn str_method(g: Prog, mut me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
+priv fn str_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
     let s = me.s.clone()
-    if f == "len" { return count_of(s.len()) }
-    if f == "is_empty" { return boolean(s.len() == 0) }
-    if f == "trim" || f == "trim_view" { return string(s.trim().clone()) }
-    if f == "clear" {
-        me.s = ""
-        return unit()
+    let n = args.len()
+    if n == 0 {
+        if f == "len" { return count_of(s.len()) }
+        if f == "is_empty" { return boolean(s.len() == 0) }
+        if f == "is_ascii" { return boolean(s.is_ascii()) }
+        if f == "char_count" { return count_of(s.char_count()) }
+        if f == "trim" || f == "trim_view" { return string(s.trim()) }
+        if f == "trim_start" || f == "trim_start_view" { return string(s.trim_start()) }
+        if f == "trim_end" || f == "trim_end_view" { return string(s.trim_end()) }
+        if f == "ascii_lower_str" { return string(s.ascii_lower_str()) }
+        if f == "ascii_upper_str" { return string(s.ascii_upper_str()) }
+        if f == "lines" || f == "lines_views" { return strings(s.lines()) }
+        if f == "split_whitespace" || f == "words_views" { return strings(s.split_whitespace()) }
+        if f == "clear" {
+            me.s = ""
+            return unit()
+        }
     }
-    if args.len() == 1 && args[0].k == VK.Str {
+    if n == 1 && args[0].k == VK.Str {
         let t = args[0].s.clone()
         if f == "push" {
             me.s.push(t)
@@ -136,17 +145,38 @@ priv fn str_method(g: Prog, mut me: V, f: str, args: Vec<V>, line: u64) -> V fai
         if f == "starts_with" { return boolean(s.starts_with(t)) }
         if f == "ends_with" { return boolean(s.ends_with(t)) }
         if f == "contains" { return boolean(s.contains(t)) }
-        if f == "split" && t.len() > 0 {
-            let kids: Vec<V> = []
-            for x in s.split(t) { kids.push(string(x.clone())) }
-            return list(move kids)
+        if f == "eq_ignore_ascii_case" { return boolean(s.eq_ignore_ascii_case(t)) }
+        if f == "cmp" { return flag_case(s.cmp(t)) }
+        if f == "count" { return count_of(s.count(t)) }
+        if f == "split" || f == "split_views" { return strings(s.split(t)) }
+        if f == "find" { return count_of(s.find(t) ?? fail missing(mut m)) }
+        if f == "rfind" { return count_of(s.rfind(t) ?? fail missing(mut m)) }
+        if f == "strip_prefix" { return string(s.strip_prefix(t) ?? fail missing(mut m)) }
+        if f == "strip_suffix" { return string(s.strip_suffix(t) ?? fail missing(mut m)) }
+    }
+    if n == 2 && args[0].k == VK.Str {
+        if f == "find_from" && args[1].k == VK.Int { return count_of(s.find_from(args[0].s, args[1].n) ?? fail missing(mut m)) }
+        if f == "replace" && args[1].k == VK.Str { return string(s.replace(args[0].s, args[1].s)) }
+    }
+    if n == 1 && args[0].k == VK.Int {
+        let x = args[0].n
+        if f == "is_char_boundary" { return boolean(s.is_char_boundary(x)) }
+        if f == "floor_char_boundary" { return count_of(s.floor_char_boundary(x)) }
+        if f == "byte" {
+            if x >= s.len() { fail trap(line, "bounds_check: index $x of ${s.len()}") }
+            return int("u8", s.byte(x).to_u64())
+        }
+        if f == "push_u64" || f == "push_i64" {
+            me.s.push(if f == "push_u64" { "$x" } else { "${x.to_i64()}" })
+            return unit()
+        }
+        if f == "push_byte" {
+            if x > 127 { fail trap(line, "requires_violation: `push_byte` takes ASCII, not $x") }
+            me.s.push_byte(x.to_u8())
+            return unit()
         }
     }
-    if f == "byte" && args.len() == 1 {
-        if args[0].n >= s.len() { fail trap(line, "bounds_check: index ${args[0].n} of ${s.len()}") }
-        return int("u8", s.byte(args[0].n).to_u64())
-    }
-    if f.starts_with("push_") && args.len() == 1 && args[0].k == VK.Int {
+    if f == "push_bool" && n == 1 && args[0].k == VK.Bool {
         me.s.push(plain(g, args[0], line)?)
         return unit()
     }
@@ -174,6 +204,30 @@ priv fn swap_out(mut me: V, i: u64) -> V {
     out
 }
 
+/// `x`, about to join the items of `me`. A bare literal takes their type.
+priv fn joining(me: V, x: V) -> V {
+    let v = x.clone()
+    if v.k == VK.Int && v.s == "" && me.kids.len() > 0 { v.s = me.kids[0].s.clone() }
+    v
+}
+
+priv fn grow(mut me: V, more: Vec<V>, line: u64) fails { Fault } {
+    if me.kids.len() + more.len() > MAX_ITEMS { fail unsupported(line, "a Vec grew past $MAX_ITEMS items") }
+    for x in more { me.kids.push(x.clone()) }
+}
+
+/// Calls a closure in the middle of a change to a Vec. What a failure leaves behind isn't modelled.
+priv fn steady(g: Prog, mut m: M, f: V, args: Vec<V>, line: u64) -> V fails { Fault } {
+    let got: Result<V, Fault> = try apply(g, mut m, f, args, line)
+    match got {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            if e.why == Why.Raised { fail unsupported(line, "a closure that fails while the Vec changes") }
+            fail Fault { why: e.why, msg: e.msg.clone() }
+        }
+    }
+}
+
 priv fn vec_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
     let len = me.kids.len()
     if f == "len" { return count_of(len) }
@@ -182,7 +236,7 @@ priv fn vec_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64
         me.kids.clear()
         return unit()
     }
-    if f == "reserve" || f == "shrink_to_fit" { return unit() }
+    if f == "reserve" { return unit() }
     if f == "pop" {
         if len == 0 { fail missing(mut m) }
         let v = me.kids[len - 1].clone()
@@ -193,12 +247,29 @@ priv fn vec_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64
         me.kids.reverse()
         return unit()
     }
-    if f == "to_str" || f == "into_vec" { return me.clone() }
-    if f == "sort" || f == "sort_by" {
+    if args.len() == 0 {
+        if f == "into_vec" { return me.clone() }
+        if f == "into_str" { return text_of(mut m, bytes_of(me, line)?)? }
+        if f == "into_str_lossy" { return string(std.text.from_utf8_lossy(bytes_of(me, line)?)) }
+        if f == "try_pop" {
+            if len == 0 { return none() }
+            let v = me.kids[len - 1].clone()
+            drop_one(mut me, len - 1)
+            return some(move v)
+        }
+        if f == "dedup" {
+            let kept: Vec<V> = []
+            for x in me.kids { if kept.len() == 0 || !same(x, kept[kept.len() - 1]) { kept.push(x.clone()) } }
+            me.kids = move kept
+            return unit()
+        }
+    }
+    if f == "sort" || f == "sort_unstable" || f == "sort_by" {
+        if f != "sort_by" && !ordered(me) { fail unsupported(line, "`$f` of structs or enums") }
         for i in 1..std.num.max(len, 1) {
             let j = i
             while j > 0 {
-                let after = if f == "sort" { order(me.kids[j - 1], me.kids[j]) > 0 } else { apply(g, mut m, args[0], [me.kids[j - 1].clone(), me.kids[j].clone()], line)?.s == "Greater" }
+                let after = if f != "sort_by" { order(me.kids[j - 1], me.kids[j]) > 0 } else { steady(g, mut m, args[0], [me.kids[j - 1].clone(), me.kids[j].clone()], line)?.s == "Greater" }
                 if !after { break }
                 let t = me.kids[j].clone()
                 me.kids[j] = me.kids[j - 1].clone()
@@ -208,24 +279,24 @@ priv fn vec_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64
         }
         return unit()
     }
-    if f == "first" || f == "last" {
-        if len == 0 { return none() }
-        return some(me.kids[if f == "first" { 0 } else { len - 1 }].clone())
-    }
     if args.len() == 1 && args[0].k == VK.Fn {
         let kept: Vec<V> = []
+        let hits: u64 = 0
         for i in 0..len {
-            let v = apply(g, mut m, args[0], [me.kids[i].clone()], line)?
+            let v = if f == "retain" { steady(g, mut m, args[0], [me.kids[i].clone()], line)? } else { apply(g, mut m, args[0], [me.kids[i].clone()], line)? }
             let yes = v.k == VK.Bool && v.n == 1
             if f == "find_index" && yes { return some(count_of(i)) }
             if f == "find" && yes { return some(me.kids[i].clone()) }
             if f == "any" && yes { return boolean(true) }
             if f == "all" && !yes { return boolean(false) }
             if (f == "filter" || f == "retain") && yes { kept.push(me.kids[i].clone()) }
+            if yes { hits += 1 }
             if f == "map" { kept.push(move v) }
         }
         if f == "find_index" || f == "find" { return none() }
         if f == "any" { return boolean(false) }
+        if f == "count" { return count_of(hits) }
+        if f == "for_each" { return unit() }
         if f == "all" { return boolean(true) }
         if f == "filter" || f == "map" { return list(move kept) }
         if f == "retain" {
@@ -235,61 +306,141 @@ priv fn vec_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64
     }
     if args.len() == 1 {
         let x = args[0].clone()
-        if f == "push" || f == "push_linear" || f == "push_byte" {
-            if len >= MAX_ITEMS { fail unsupported(line, "a Vec grew past $MAX_ITEMS items") }
-            if x.k == VK.Int && x.s == "" && len > 0 { x.s = me.kids[0].s.clone() }
-            me.kids.push(move x)
+        if f == "push" || f == "push_linear" {
+            let v = joining(me, x)
+            grow(mut me, [move v], line)?
+            return unit()
+        }
+        if f == "push_byte" {
+            grow(mut me, [int("u8", x.n)], line)?
             return unit()
         }
         if f == "contains" { return boolean(find(me.kids, x).is_some()) }
-        if f == "push_u32_le" {
-            for k in 0..4 { me.kids.push(int("u8", (x.n >> (8 * k)) & 255)) }
+        if f == "index_of" { return count_of(find(me.kids, x) ?? fail missing(mut m)) }
+        if f == "binary_search" && ordered(me) && ordered(x) {
+            // The same steps as `std`, so that repeated items give the same index.
+            let left = len
+            let lo: u64 = 0
+            while left > 1 {
+                let half = left / 2
+                if order(me.kids[lo + half], x) <= 0 { lo += half }
+                left -= half
+            }
+            if len == 0 || order(me.kids[lo], x) != 0 { fail missing(mut m) }
+            return count_of(lo)
+        }
+        if word_name(f, "push_") is .Some(w) {
+            if !w.neg && x.k == VK.Int {
+                grow(mut me, word_bytes(w, x.n), line)?
+                return unit()
+            }
+        }
+        if (f == "push_u64" || f == "push_i64") && x.k == VK.Int {
+            grow(mut me, byte_list(std.bytes.of_str(if f == "push_u64" { "${x.n}" } else { "${x.n.to_i64()}" })).kids, line)?
             return unit()
         }
-        if f == "push_bytes" || f == "append" || f == "append_move" || f == "append_copy" || f == "append_cloned" {
-            for y in x.kids { me.kids.push(y.clone()) }
+        if (f == "append_move" || f == "append_copy" || f == "append_cloned") && x.k == VK.Vec {
+            grow(mut me, x.kids, line)?
             return unit()
         }
-        if f == "push_str" {
-            for k in 0..x.s.len() { me.kids.push(int("u8", x.s.byte(k).to_u64())) }
+        if f == "push_bytes" || f == "push_str" {
+            grow(mut me, byte_list(bytes_of(x, line)?).kids, line)?
             return unit()
+        }
+        if f == "view_span" && x.k == VK.Rec && x.s == "std.bytes.Span" {
+            let from = x.kids[0].n
+            let to = from + x.kids[1].n
+            if to > len { fail trap(line, "bounds_check: $from..$to of $len") }
+            return list(me.kids.slice(from, to))
         }
         if x.k == VK.Int {
-            if f == "get" || f == "remove" || f == "swap_remove" {
+            if f == "byte" {
+                if x.n >= len { fail trap(line, "bounds_check: index ${x.n} of $len") }
+                return me.kids[x.n].clone()
+            }
+            if f == "try_remove" {
+                if x.n >= len { return none() }
+                let v = me.kids[x.n].clone()
+                drop_one(mut me, x.n)
+                return some(move v)
+            }
+            if f == "drop_front" {
+                me.kids = me.kids.slice(std.num.min(x.n, len), len)
+                return unit()
+            }
+            if f == "get" || f == "remove" || f == "remove_copy" || f == "swap_remove" {
                 if x.n >= len { fail missing(mut m) }
                 if f == "swap_remove" { return swap_out(mut me, x.n) }
                 let v = me.kids[x.n].clone()
-                if f == "remove" { drop_one(mut me, x.n) }
+                if f != "get" { drop_one(mut me, x.n) }
                 return v
             }
             if f == "get_view" || f == "get_cloned" { return if x.n < len { some(me.kids[x.n].clone()) } else { none() } }
             if f == "truncate" {
-                while me.kids.len() > x.n { drop_one(mut me, me.kids.len() - 1) }
+                me.kids.truncate(x.n)
                 return unit()
             }
             if f == "consume" {
                 if x.n > len { fail trap(line, "bounds_check: consume ${x.n} of $len") }
-                for _ in 0..x.n { drop_one(mut me, 0) }
+                me.kids = me.kids.slice(x.n, len)
                 return unit()
             }
         }
     }
-    if args.len() == 2 && (f == "slice" || f == "view_range") {
-        if args[0].n > args[1].n || args[1].n > len { fail trap(line, "bounds_check: ${args[0].n}..${args[1].n} of $len") }
-        let kids: Vec<V> = []
-        for i in args[0].n..args[1].n { kids.push(me.kids[i].clone()) }
-        return list(move kids)
+    if f == "fold" && args.len() == 2 && args[1].k == VK.Fn {
+        let acc = args[0].clone()
+        for x in me.kids { acc = apply(g, mut m, args[1], [acc.clone(), x.clone()], line)? }
+        return acc
     }
-    if args.len() == 2 && f == "insert" {
-        if args[0].n > len { fail trap(line, "bounds_check: insert at ${args[0].n} of $len") }
-        let kids: Vec<V> = []
-        for i in 0..=len {
-            if i == args[0].n { kids.push(args[1].clone()) }
-            if i < len { kids.push(me.kids[i].clone()) }
+    if args.len() == 2 && args[0].k == VK.Int {
+        let i = args[0].n
+        let j = args[1].n
+        if f == "slice" || f == "view_range" || f == "to_str_range" {
+            if i > j || j > len { fail trap(line, "bounds_check: $i..$j of $len") }
+            let part = list(me.kids.slice(i, j))
+            return if f == "to_str_range" { text_of(mut m, bytes_of(part, line)?)? } else { part }
         }
-        me.kids = move kids
-        return unit()
+        if f == "swap" {
+            if i >= len || j >= len { fail trap(line, "bounds_check: swap $i and $j of $len") }
+            me.kids.swap(i, j)
+            return unit()
+        }
+        if f == "resize" || f == "resize_u8" {
+            if i > MAX_ITEMS { fail unsupported(line, "a Vec grew past $MAX_ITEMS items") }
+            me.kids.truncate(i)
+            while me.kids.len() < i { me.kids.push(int("u8", j)) }
+            return unit()
+        }
+        if word_name(f, "put_") is .Some(w) {
+            if !w.neg {
+                if i > len || len - i < w.size { fail trap(line, "bounds_check: ${w.size} bytes at $i of $len") }
+                let word = word_bytes(w, j)
+                for k in 0..w.size { me.kids[i + k] = word[k].clone() }
+                return unit()
+            }
+        }
+        if f == "insert" || f == "insert_copy" {
+            if i > len { fail missing(mut m) }
+            let v = joining(me, args[1])
+            me.kids.insert(i, v) ?? ()
+            return unit()
+        }
+        if f == "replace" {
+            if i >= len { fail missing(mut m) }
+            let old = me.kids[i].clone()
+            me.kids[i] = joining(me, args[1])
+            return old
+        }
+        if f == "set" {
+            // Past the end `Vec` fails and `Bytes` traps, and both are the same value here.
+            if i >= len { fail unsupported(line, "`set` at $i of $len") }
+            me.kids[i] = joining(me, args[1])
+            return unit()
+        }
     }
+    let all: Vec<V> = [me.clone()]
+    for x in args { all.push(x.clone()) }
+    if bytes_call(mut m, f, all, line)? is .Some(v) { return v.clone() }
     fail unsupported(line, "the Vec method `$f`")
 }
 

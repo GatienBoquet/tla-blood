@@ -1,0 +1,367 @@
+namespace tla_blood
+
+// Each `assert` runs in Blood itself, and the `holds` after it asks TLA-blood the same thing.
+
+const START: str = "namespace t\npub struct S { n: u64 = 0 }\npub fn init() -> S { S {} }\n"
+
+/// Whether `e` is true for TLA-blood, after the lines `first`.
+fn agrees(first: str, e: str) -> bool { check([("t.blood", "${START}pub fn ok(s: S) -> bool { $first\n $e }")], Config {}).status == 0 }
+
+fn stops(e: str, want: str) -> bool { check([("t.blood", "${START}pub fn go(mut s: S) { $e }")], Config {}).text.contains(want) }
+
+test "std.bytes reads words" {
+    let first = ""
+    let b: Vec<u8> = [1, 2, 3, 0xf4, 5, 6, 7, 0x88, 9]
+    first.push("let b: Vec<u8> = [1, 2, 3, 0xf4, 5, 6, 7, 0x88, 9]
+")
+    assert std.bytes.load_u16_le(b, 1) == 0x0302 && std.bytes.load_u16_be(b, 1) == 0x0203
+    assert agrees(first, "std.bytes.load_u16_le(b, 1) == 0x0302 && std.bytes.load_u16_be(b, 1) == 0x0203")
+    assert std.bytes.load_u24_le(b, 0) == 0x030201 && std.bytes.load_u24_be(b, 0) == 0x010203
+    assert agrees(first, "std.bytes.load_u24_le(b, 0) == 0x030201 && std.bytes.load_u24_be(b, 0) == 0x010203")
+    assert std.bytes.load_u32_le(b, 0) == 0xf4030201 && std.bytes.load_u32_be(b, 0) == 0x010203f4
+    assert agrees(first, "std.bytes.load_u32_le(b, 0) == 0xf4030201 && std.bytes.load_u32_be(b, 0) == 0x010203f4")
+    assert std.bytes.load_u64_le(b, 1) == 0x09880706_05f40302 && std.bytes.load_u64_be(b, 0) == 0x010203f4_05060788
+    assert agrees(first, "std.bytes.load_u64_le(b, 1) == 0x09880706_05f40302 && std.bytes.load_u64_be(b, 0) == 0x010203f4_05060788")
+    assert std.bytes.load_i16_be(b, 3) == -3067 && std.bytes.load_i24_le(b, 1) == -785662 && std.bytes.load_i24_be(b, 3) == -785146
+    assert agrees(first, "std.bytes.load_i16_be(b, 3) == -3067 && std.bytes.load_i24_le(b, 1) == -785662 && std.bytes.load_i24_be(b, 3) == -785146")
+    assert std.bytes.load_i32_le(b, 0) == -201129471 && std.bytes.load_i64_le(b, 0) < 0 && std.bytes.load_i64_be(b, 0) > 0
+    assert agrees(first, "std.bytes.load_i32_le(b, 0) == -201129471 && std.bytes.load_i64_le(b, 0) < 0 && std.bytes.load_i64_be(b, 0) > 0")
+    assert std.bytes.load_u16_be("AB", 0) == 0x4142
+    assert agrees(first, "std.bytes.load_u16_be(\"AB\", 0) == 0x4142")
+    assert std.bytes.load_u16_le(b, 0).to_u32() + 65535 == 66048
+    assert agrees(first, "std.bytes.load_u16_le(b, 0).to_u32() + 65535 == 66048")
+}
+
+test "std.bytes searches and compares" {
+    let first = ""
+    let b: Vec<u8> = std.bytes.of_str("a,b,,c")
+    first.push("let b: Vec<u8> = std.bytes.of_str(\"a,b,,c\")
+")
+    assert std.bytes.find_byte(b, 0, 6, ',') == 1 && std.bytes.find_byte(b, 2, 3, ',') == 3 && std.bytes.find_byte(b, 6, 6, 'a') == 6
+    assert agrees(first, "std.bytes.find_byte(b, 0, 6, ',') == 1 && std.bytes.find_byte(b, 2, 3, ',') == 3 && std.bytes.find_byte(b, 6, 6, 'a') == 6")
+    assert std.bytes.count_byte(b, ',') == 3 && std.bytes.count_byte("", ',') == 0
+    assert agrees(first, "std.bytes.count_byte(b, ',') == 3 && std.bytes.count_byte(\"\", ',') == 0")
+    assert (std.bytes.find_byte_opt(b, 'c') ?? 9) == 5 && std.bytes.find_byte_opt(b, 'z').is_none()
+    assert agrees(first, "(std.bytes.find_byte_opt(b, 'c') ?? 9) == 5 && std.bytes.find_byte_opt(b, 'z').is_none()")
+    assert (std.bytes.rfind_byte(b, ',') ?? 9) == 4 && (std.bytes.rfind(b, ",") ?? 9) == 4 && (std.bytes.rfind(b, "") ?? 9) == 6
+    assert agrees(first, "(std.bytes.rfind_byte(b, ',') ?? 9) == 4 && (std.bytes.rfind(b, \",\") ?? 9) == 4 && (std.bytes.rfind(b, \"\") ?? 9) == 6")
+    assert std.bytes.find(b, 0, 6, ",,") == 3 && std.bytes.find(b, 0, 6, "zz") == 6 && std.bytes.find(b, 2, 6, "") == 2
+    assert agrees(first, "std.bytes.find(b, 0, 6, \",,\") == 3 && std.bytes.find(b, 0, 6, \"zz\") == 6 && std.bytes.find(b, 2, 6, \"\") == 2")
+    assert std.bytes.eq_ignore_ascii_case("GET /", 0, 3, "get") && !std.bytes.eq_ignore_ascii_case("GET /", 0, 4, "get")
+    assert agrees(first, "std.bytes.eq_ignore_ascii_case(\"GET /\", 0, 3, \"get\") && !std.bytes.eq_ignore_ascii_case(\"GET /\", 0, 4, \"get\")")
+    assert std.bytes.starts_with(b, "a,") && !std.bytes.ends_with(b, "a") && std.bytes.eq("ab", "ab") && !std.bytes.eq("ab", "a")
+    assert agrees(first, "std.bytes.starts_with(b, \"a,\") && !std.bytes.ends_with(b, \"a\") && std.bytes.eq(\"ab\", \"ab\") && !std.bytes.eq(\"ab\", \"a\")")
+    assert std.bytes.cmp("ab", "b") is .Less && std.bytes.cmp("ab", "a") is .Greater && std.bytes.cmp("a", "a") is .Equal
+    assert agrees(first, "std.bytes.cmp(\"ab\", \"b\") is .Less && std.bytes.cmp(\"ab\", \"a\") is .Greater && std.bytes.cmp(\"a\", \"a\") is .Equal")
+    assert std.bytes.is_space(11) && std.bytes.is_space(' ') && !std.bytes.is_space('a')
+    assert agrees(first, "std.bytes.is_space(11) && std.bytes.is_space(' ') && !std.bytes.is_space('a')")
+}
+
+test "std.bytes turns into text and back" {
+    let first = ""
+    let bad: Vec<u8> = [97, 0xff, 98]
+    first.push("let bad: Vec<u8> = [97, 0xff, 98]
+")
+    let cut: Vec<u8> = [0xe2, 0x82]
+    first.push("let cut: Vec<u8> = [0xe2, 0x82]
+")
+    let euro: Vec<u8> = [0xe2, 0x82, 0xac]
+    first.push("let euro: Vec<u8> = [0xe2, 0x82, 0xac]
+")
+    assert std.bytes.of_str("hi")[1] == 105 && std.bytes.of_str("").len() == 0
+    assert agrees(first, "std.bytes.of_str(\"hi\")[1] == 105 && std.bytes.of_str(\"\").len() == 0")
+    assert (std.bytes.to_str(euro) ?? "") == "€" && (std.bytes.to_str(bad) ?? "no") == "no"
+    assert agrees(first, "(std.bytes.to_str(euro) ?? \"\") == \"€\" && (std.bytes.to_str(bad) ?? \"no\") == \"no\"")
+    assert (euro.to_str() ?? "") == "€" && (bad.to_str() ?? "no") == "no" && (euro.to_str_range(0, 0) ?? "no") == ""
+    assert agrees(first, "(euro.to_str() ?? \"\") == \"€\" && (bad.to_str() ?? \"no\") == \"no\" && (euro.to_str_range(0, 0) ?? \"no\") == \"\"")
+    assert (try { std.bytes.to_str(bad)?.len() } catch { std.Malformed { at } => at + 10 }) == 11
+    assert agrees(first, "(try { std.bytes.to_str(bad)?.len() } catch { std.Malformed { at } => at + 10 }) == 11")
+    assert (try { cut.to_str()?.len() } catch { std.Malformed { at } => at + 10 }) == 12
+    assert agrees(first, "(try { cut.to_str()?.len() } catch { std.Malformed { at } => at + 10 }) == 12")
+    assert (try { std.bytes.to_str_ascii(euro)?.len() } catch { std.Malformed { at } => at + 10 }) == 10
+    assert agrees(first, "(try { std.bytes.to_str_ascii(euro)?.len() } catch { std.Malformed { at } => at + 10 }) == 10")
+    assert std.bytes.is_valid_utf8(euro) && !std.bytes.is_valid_utf8(bad) && !std.bytes.is_ascii(euro)
+    assert agrees(first, "std.bytes.is_valid_utf8(euro) && !std.bytes.is_valid_utf8(bad) && !std.bytes.is_ascii(euro)")
+    assert std.bytes.trim_ascii(" \t a b\n").len() == 3 && std.bytes.trim_ascii_start(" a ").len() == 2 && std.bytes.trim_ascii_end(" a ").len() == 2
+    assert agrees(first, "std.bytes.trim_ascii(\" \\t a b\\n\").len() == 3 && std.bytes.trim_ascii_start(\" a \").len() == 2 && std.bytes.trim_ascii_end(\" a \").len() == 2")
+    assert (std.text.from_utf8(euro) ?? "") == "€" && (std.text.from_utf8_slice(bad) ?? "no") == "no"
+    assert agrees(first, "(std.text.from_utf8(euro) ?? \"\") == \"€\" && (std.text.from_utf8_slice(bad) ?? \"no\") == \"no\"")
+    assert std.text.from_utf8_lossy(bad) == "a�b" && std.text.from_utf8_lossy(cut) == "�" && std.text.from_utf8_lossy(euro) == "€"
+    assert agrees(first, "std.text.from_utf8_lossy(bad) == \"a�b\" && std.text.from_utf8_lossy(cut) == \"�\" && std.text.from_utf8_lossy(euro) == \"€\"")
+}
+
+test "std.num parses and clamps" {
+    let first = ""
+    assert (std.num.parse_u64("+42") ?? 0) == 42 && (std.num.parse_u64("18446744073709551615") ?? 0) == std.u64.MAX
+    assert agrees(first, "(std.num.parse_u64(\"+42\") ?? 0) == 42 && (std.num.parse_u64(\"18446744073709551615\") ?? 0) == std.u64.MAX")
+    assert (std.num.parse_i64("-9223372036854775808") ?? 0) == std.i64.MIN && (std.num.parse_i64("+7") ?? 0) == 7
+    assert agrees(first, "(std.num.parse_i64(\"-9223372036854775808\") ?? 0) == std.i64.MIN && (std.num.parse_i64(\"+7\") ?? 0) == 7")
+    assert (try { std.num.parse_u64("80x")? } catch { std.Malformed { at } => at + 100, std.Overflow {} => 1 }) == 102
+    assert agrees(first, "(try { std.num.parse_u64(\"80x\")? } catch { std.Malformed { at } => at + 100, std.Overflow {} => 1 }) == 102")
+    assert (try { std.num.parse_u64("")? } catch { std.Malformed { at } => at + 100, std.Overflow {} => 1 }) == 100
+    assert agrees(first, "(try { std.num.parse_u64(\"\")? } catch { std.Malformed { at } => at + 100, std.Overflow {} => 1 }) == 100")
+    assert (try { std.num.parse_u64("-1")? } catch { std.Malformed { at } => at + 100, std.Overflow {} => 1 }) == 100
+    assert agrees(first, "(try { std.num.parse_u64(\"-1\")? } catch { std.Malformed { at } => at + 100, std.Overflow {} => 1 }) == 100")
+    assert (try { std.num.parse_u64("18446744073709551616")? } catch { std.Malformed { at } => at + 100, std.Overflow {} => 1 }) == 1
+    assert agrees(first, "(try { std.num.parse_u64(\"18446744073709551616\")? } catch { std.Malformed { at } => at + 100, std.Overflow {} => 1 }) == 1")
+    assert (try { std.num.parse_i64("9223372036854775808")? } catch { std.Malformed { at } => 5, std.Overflow {} => 1 }) == 1
+    assert agrees(first, "(try { std.num.parse_i64(\"9223372036854775808\")? } catch { std.Malformed { at } => 5, std.Overflow {} => 1 }) == 1")
+    assert (try { std.num.parse_u8("256")? } catch { std.Malformed { at } => 5, std.Overflow {} => 1 }) == 1
+    assert agrees(first, "(try { std.num.parse_u8(\"256\")? } catch { std.Malformed { at } => 5, std.Overflow {} => 1 }) == 1")
+    assert (std.num.parse_i8("-128") ?? 0) == std.i8.MIN && (std.num.parse_u16("65535") ?? 0) == std.u16.MAX
+    assert agrees(first, "(std.num.parse_i8(\"-128\") ?? 0) == std.i8.MIN && (std.num.parse_u16(\"65535\") ?? 0) == std.u16.MAX")
+    assert (std.num.parse_bool("true") ?? false) && !(std.num.parse_bool("True") ?? false)
+    assert agrees(first, "(std.num.parse_bool(\"true\") ?? false) && !(std.num.parse_bool(\"True\") ?? false)")
+    assert std.num.clamp<u64>(7, 1, 5) == 5 && std.num.clamp<i64>(-7, -3, 5) == -3 && std.num.clamp<u64>(3, 1, 5) == 3
+    assert agrees(first, "std.num.clamp<u64>(7, 1, 5) == 5 && std.num.clamp<i64>(-7, -3, 5) == -3 && std.num.clamp<u64>(3, 1, 5) == 3")
+    assert std.num.min<str>("b", "a") == "a" && std.num.max<str>("b", "a") == "b" && std.num.max<i64>(-1, 1) == 1 && std.num.min<u64>(4, 4) == 4
+    assert agrees(first, "std.num.min<str>(\"b\", \"a\") == \"a\" && std.num.max<str>(\"b\", \"a\") == \"b\" && std.num.max<i64>(-1, 1) == 1 && std.num.min<u64>(4, 4) == 4")
+}
+
+test "str finds and cuts" {
+    let first = ""
+    let s = "a€b, a€b"
+    first.push("let s = \"a€b, a€b\"
+")
+    assert (s.find("€b") ?? 99) == 1 && (s.rfind("€b") ?? 99) == 8 && (s.find("z") ?? 99) == 99 && (s.find("") ?? 99) == 0
+    assert agrees(first, "(s.find(\"€b\") ?? 99) == 1 && (s.rfind(\"€b\") ?? 99) == 8 && (s.find(\"z\") ?? 99) == 99 && (s.find(\"\") ?? 99) == 0")
+    assert (s.find_from("a", 1) ?? 99) == 7 && (s.find_from("a", 50) ?? 99) == 99 && (s.rfind("") ?? 99) == 12
+    assert agrees(first, "(s.find_from(\"a\", 1) ?? 99) == 7 && (s.find_from(\"a\", 50) ?? 99) == 99 && (s.rfind(\"\") ?? 99) == 12")
+    assert s.replace("a", "xy") == "xy€b, xy€b" && "aaa".replace("aa", "b") == "ba" && s.replace("", "z") == s
+    assert agrees(first, "s.replace(\"a\", \"xy\") == \"xy€b, xy€b\" && \"aaa\".replace(\"aa\", \"b\") == \"ba\" && s.replace(\"\", \"z\") == s")
+    assert "a\r\nb\r\n\nc\r".lines().len() == 4 && "a\r\nb\r".lines()[1] == "b" && "".lines().len() == 0
+    assert agrees(first, "\"a\\r\\nb\\r\\n\\nc\\r\".lines().len() == 4 && \"a\\r\\nb\\r\".lines()[1] == \"b\" && \"\".lines().len() == 0")
+    assert " a  b\t\nc ".split_whitespace().len() == 3
+    assert agrees(first, "\" a  b\\t\\nc \".split_whitespace().len() == 3")
+    assert "CAFÉ".ascii_lower_str() == "cafÉ" && "café".ascii_upper_str() == "CAFé"
+    assert agrees(first, "\"CAFÉ\".ascii_lower_str() == \"cafÉ\" && \"café\".ascii_upper_str() == \"CAFé\"")
+    assert s.is_char_boundary(1) && !s.is_char_boundary(2) && s.is_char_boundary(12) && !s.is_char_boundary(13)
+    assert agrees(first, "s.is_char_boundary(1) && !s.is_char_boundary(2) && s.is_char_boundary(12) && !s.is_char_boundary(13)")
+    assert s.floor_char_boundary(3) == 1 && s.floor_char_boundary(4) == 4 && s.floor_char_boundary(99) == 12
+    assert agrees(first, "s.floor_char_boundary(3) == 1 && s.floor_char_boundary(4) == 4 && s.floor_char_boundary(99) == 12")
+    assert "ab".cmp("b") is .Less && "é".cmp("z") is .Greater && "a".cmp("a") is .Equal
+    assert agrees(first, "\"ab\".cmp(\"b\") is .Less && \"é\".cmp(\"z\") is .Greater && \"a\".cmp(\"a\") is .Equal")
+    assert std.text.eq_ignore_ascii_case("Host", "hOST") && !std.text.eq_ignore_ascii_case("É", "é") && "Ab".eq_ignore_ascii_case("aB")
+    assert agrees(first, "std.text.eq_ignore_ascii_case(\"Host\", \"hOST\") && !std.text.eq_ignore_ascii_case(\"É\", \"é\") && \"Ab\".eq_ignore_ascii_case(\"aB\")")
+    assert " a ".trim_start() == "a " && " a ".trim_end() == " a" && "a,b".split("").len() == 1 && "aaa".count("aa") == 1
+    assert agrees(first, "\" a \".trim_start() == \"a \" && \" a \".trim_end() == \" a\" && \"a,b\".split(\"\").len() == 1 && \"aaa\".count(\"aa\") == 1")
+    assert ("--x".strip_prefix("--") ?? "") == "x" && ("x.md".strip_suffix(".txt") ?? "no") == "no" && "a€".char_count() == 2
+    assert agrees(first, "(\"--x\".strip_prefix(\"--\") ?? \"\") == \"x\" && (\"x.md\".strip_suffix(\".txt\") ?? \"no\") == \"no\" && \"a€\".char_count() == 2")
+    assert std.text.is_ascii_digit('7') && !std.text.is_ascii_alpha('7') && std.text.ascii_lower('A') == 'a' && std.text.is_ascii_hexdigit('F')
+    assert agrees(first, "std.text.is_ascii_digit('7') && !std.text.is_ascii_alpha('7') && std.text.ascii_lower('A') == 'a' && std.text.is_ascii_hexdigit('F')")
+}
+
+test "integers move their bits" {
+    let first = ""
+    let x: u8 = 0b1001_0000
+    first.push("let x: u8 = 0b1001_0000
+")
+    let y: u32 = 0x12345678
+    first.push("let y: u32 = 0x12345678
+")
+    let z: i16 = -2
+    first.push("let z: i16 = -2
+")
+    assert x.rotate_left(1) == 0b0010_0001 && x.rotate_right(9) == 0b0100_1000 && x.rotate_left(8) == x && z.rotate_left(1) == -3
+    assert agrees(first, "x.rotate_left(1) == 0b0010_0001 && x.rotate_right(9) == 0b0100_1000 && x.rotate_left(8) == x && z.rotate_left(1) == -3")
+    assert z.rotate_left(-1) == 32767 && y.rotate_left(8) == 0x34567812
+    assert agrees(first, "z.rotate_left(-1) == 32767 && y.rotate_left(8) == 0x34567812")
+    assert y.swap_bytes() == 0x78563412 && x.swap_bytes() == x && std.u16.swap_bytes(1) == 256
+    assert agrees(first, "y.swap_bytes() == 0x78563412 && x.swap_bytes() == x && std.u16.swap_bytes(1) == 256")
+    assert x.reverse_bits() == 9 && z.reverse_bits() == 32767 && std.u64.reverse_bits(1) == 1 << 63
+    assert agrees(first, "x.reverse_bits() == 9 && z.reverse_bits() == 32767 && std.u64.reverse_bits(1) == 1 << 63")
+    assert x.popcount() == 2 && std.u64.MAX.popcount() == 64 && std.u8.popcount(255) == 8
+    assert agrees(first, "x.popcount() == 2 && std.u64.MAX.popcount() == 64 && std.u8.popcount(255) == 8")
+    assert x.leading_zeros() == 0 && y.leading_zeros() == 3 && std.u16.leading_zeros(0) == 16 && std.u8.leading_zeros(1) == 7
+    assert agrees(first, "x.leading_zeros() == 0 && y.leading_zeros() == 3 && std.u16.leading_zeros(0) == 16 && std.u8.leading_zeros(1) == 7")
+    assert x.trailing_zeros() == 4 && std.u32.trailing_zeros(0) == 32 && std.u64.trailing_zeros(0) == 64
+    assert agrees(first, "x.trailing_zeros() == 4 && std.u32.trailing_zeros(0) == 32 && std.u64.trailing_zeros(0) == 64")
+    assert z.abs() == 2 && std.i32.MIN.unsigned_abs() == 2147483648 && std.i64.MIN.unsigned_abs() == 1 << 63
+    assert agrees(first, "z.abs() == 2 && std.i32.MIN.unsigned_abs() == 2147483648 && std.i64.MIN.unsigned_abs() == 1 << 63")
+    assert std.i8.MAX.saturating_add(1) == std.i8.MAX && std.i8.MIN.saturating_add(-1) == std.i8.MIN && std.i64.MIN.saturating_sub(1) == std.i64.MIN && std.i32.MAX.saturating_mul(-2) == std.i32.MIN
+    assert agrees(first, "std.i8.MAX.saturating_add(1) == std.i8.MAX && std.i8.MIN.saturating_add(-1) == std.i8.MIN && std.i64.MIN.saturating_sub(1) == std.i64.MIN && std.i32.MAX.saturating_mul(-2) == std.i32.MIN")
+    assert (try { x.checked_div(0)? } catch { std.DivByZero {} => 7 }) == 7
+    assert agrees(first, "(try { x.checked_div(0)? } catch { std.DivByZero {} => 7 }) == 7")
+}
+
+test "Vec changes in place" {
+    let first = ""
+    let v: Vec<u64> = [5, 1, 1, 3]
+    first.push("let v: Vec<u64> = [5, 1, 1, 3]
+")
+    v.swap(0, 3)
+    first.push("v.swap(0, 3)
+")
+    assert v[0] == 3 && v[3] == 5 && (v.index_of(1) ?? 9) == 1 && (v.index_of(8) ?? 9) == 9
+    assert agrees(first, "v[0] == 3 && v[3] == 5 && (v.index_of(1) ?? 9) == 1 && (v.index_of(8) ?? 9) == 9")
+    v.insert(4, 6) ?? ()
+    first.push("v.insert(4, 6) ?? ()
+")
+    v.insert(9, 7) ?? ()
+    first.push("v.insert(9, 7) ?? ()
+")
+    assert v.len() == 5 && v[4] == 6
+    assert agrees(first, "v.len() == 5 && v[4] == 6")
+    assert (v.set(0, 0) ?? ()) == () && (v.replace(4, 8) ?? 0) == 6 && (v.replace(9, 8) ?? 77) == 77
+    assert agrees(first, "(v.set(0, 0) ?? ()) == () && (v.replace(4, 8) ?? 0) == 6 && (v.replace(9, 8) ?? 77) == 77")
+    first.push("let _ = (v.set(0, 0) ?? ()) == () && (v.replace(4, 8) ?? 0) == 6 && (v.replace(9, 8) ?? 77) == 77
+")
+    v.dedup()
+    first.push("v.dedup()
+")
+    assert v.len() == 4 && v[1] == 1 && v[2] == 5 && v[3] == 8
+    assert agrees(first, "v.len() == 4 && v[1] == 1 && v[2] == 5 && v[3] == 8")
+    assert (v.binary_search(5) ?? 9) == 2 && (v.binary_search(6) ?? 9) == 9
+    assert agrees(first, "(v.binary_search(5) ?? 9) == 2 && (v.binary_search(6) ?? 9) == 9")
+    assert v.count() { x => x > 1 } == 2 && v.fold(10) { a, x => a + x } == 24
+    assert agrees(first, "v.count() { x => x > 1 } == 2 && v.fold(10) { a, x => a + x } == 24")
+    assert (v.try_remove(1) ?? 9) == 1 && v.try_remove(9).is_none() && (v.try_pop() ?? 9) == 8 && v.len() == 2
+    assert agrees(first, "(v.try_remove(1) ?? 9) == 1 && v.try_remove(9).is_none() && (v.try_pop() ?? 9) == 8 && v.len() == 2")
+    first.push("let _ = (v.try_remove(1) ?? 9) == 1 && v.try_remove(9).is_none() && (v.try_pop() ?? 9) == 8 && v.len() == 2
+")
+    v.drop_front(1)
+    first.push("v.drop_front(1)
+")
+    assert v.len() == 1 && v[0] == 5
+    assert agrees(first, "v.len() == 1 && v[0] == 5")
+    v.drop_front(9)
+    first.push("v.drop_front(9)
+")
+    assert v.is_empty() && v.try_pop().is_none()
+    assert agrees(first, "v.is_empty() && v.try_pop().is_none()")
+}
+
+test "Bytes are written and read back" {
+    let first = ""
+    let b = std.bytes.Bytes.new()
+    first.push("let b = std.bytes.Bytes.new()
+")
+    b.push_u16_be(0x0102)
+    first.push("b.push_u16_be(0x0102)
+")
+    b.push_u16_le(0x0102)
+    first.push("b.push_u16_le(0x0102)
+")
+    b.push_u24_be(0xff030405)
+    first.push("b.push_u24_be(0xff030405)
+")
+    b.push_u24_le(0x030405)
+    first.push("b.push_u24_le(0x030405)
+")
+    b.push_u32_be(0x01020304)
+    first.push("b.push_u32_be(0x01020304)
+")
+    b.push_u64_be(7)
+    first.push("b.push_u64_be(7)
+")
+    b.push_u64_le(7)
+    first.push("b.push_u64_le(7)
+")
+    assert b.len() == 30 && b.byte(1) == 2 && b.byte(2) == 2 && b.byte(4) == 3 && b.byte(7) == 5 && b.byte(13) == 4 && b.byte(21) == 7 && b.byte(22) == 7
+    assert agrees(first, "b.len() == 30 && b.byte(1) == 2 && b.byte(2) == 2 && b.byte(4) == 3 && b.byte(7) == 5 && b.byte(13) == 4 && b.byte(21) == 7 && b.byte(22) == 7")
+    b.put_u16_be(0, 0xabcd)
+    first.push("b.put_u16_be(0, 0xabcd)
+")
+    b.put_u32_le(2, 0x01020304)
+    first.push("b.put_u32_le(2, 0x01020304)
+")
+    assert b.byte(0) == 0xab && b.byte(2) == 4 && b.byte(5) == 1 && b.len() == 30
+    assert agrees(first, "b.byte(0) == 0xab && b.byte(2) == 4 && b.byte(5) == 1 && b.len() == 30")
+    b.consume(29)
+    first.push("b.consume(29)
+")
+    b.truncate(9)
+    first.push("b.truncate(9)
+")
+    assert b.len() == 1 && b.byte(0) == 0
+    assert agrees(first, "b.len() == 1 && b.byte(0) == 0")
+    b.clear()
+    first.push("b.clear()
+")
+    b.push_u64(18446744073709551615)
+    first.push("b.push_u64(18446744073709551615)
+")
+    b.push_byte(' ')
+    first.push("b.push_byte(' ')
+")
+    b.push_i64(-9223372036854775808)
+    first.push("b.push_i64(-9223372036854775808)
+")
+    b.push_bytes("€")
+    first.push("b.push_bytes(\"€\")
+")
+    b.push_str("!")
+    first.push("b.push_str(\"!\")
+")
+    assert (b.to_str() ?? "") == "18446744073709551615 -9223372036854775808€!"
+    assert agrees(first, "(b.to_str() ?? \"\") == \"18446744073709551615 -9223372036854775808€!\"")
+    assert (b.to_str_range(18, 23) ?? "") == "15 -9" && (b.to_str_range(0, 42) ?? "no") == "no"
+    assert agrees(first, "(b.to_str_range(18, 23) ?? \"\") == \"15 -9\" && (b.to_str_range(0, 42) ?? \"no\") == \"no\"")
+    assert std.bytes.load_u16_be(b.view_span(std.bytes.Span { off: 1, len: 2 }), 0) == 0x3834
+    assert agrees(first, "std.bytes.load_u16_be(b.view_span(std.bytes.Span { off: 1, len: 2 }), 0) == 0x3834")
+    b.resize(3, 65)
+    first.push("b.resize(3, 65)
+")
+    b.resize(5, 65)
+    first.push("b.resize(5, 65)
+")
+    assert (b.to_str() ?? "") == "184AA"
+    assert agrees(first, "(b.to_str() ?? \"\") == \"184AA\"")
+    let v = std.bytes.Bytes.into_vec(move b)
+    first.push("let v = std.bytes.Bytes.into_vec(move b)
+")
+    v.push(66)
+    first.push("v.push(66)
+")
+    assert (std.bytes.Bytes.from_vec(move v).to_str() ?? "") == "184AAB"
+    assert agrees(first, "(std.bytes.Bytes.from_vec(move v).to_str() ?? \"\") == \"184AAB\"")
+}
+
+test "a str lends its bytes, and grows by numbers" {
+    let first = ""
+    let b: [u8] = "é!"
+    first.push("let b: [u8] = \"é!\"
+")
+    assert b.len() == 3 && b[0] == 0xc3 && b[1..3].len() == 2
+    assert agrees(first, "b.len() == 3 && b[0] == 0xc3 && b[1..3].len() == 2")
+    let s = "n="
+    first.push("let s = \"n=\"
+")
+    s.push_u64(7)
+    first.push("s.push_u64(7)
+")
+    s.push_i64(-7)
+    first.push("s.push_i64(-7)
+")
+    s.push_byte(65)
+    first.push("s.push_byte(65)
+")
+    s.push_bool(true)
+    first.push("s.push_bool(true)
+")
+    assert s == "n=7-7Atrue"
+    assert agrees(first, "s == \"n=7-7Atrue\"")
+}
+
+test "std traps where Blood does" {
+    let b = "let b: Vec<u8> = [1, 2, 3]\n"
+    assert stops("${b}s.n = std.bytes.load_u32_le(b, 0).to_u64()", "bounds_check: 4 bytes at 0 of 3")
+    assert stops("${b}s.n = std.bytes.load_u16_be(b, std.u64.MAX).to_u64()", "bounds_check")
+    assert stops("${b}s.n = std.bytes.find_byte(b, 0, 4, 1)", "requires_violation")
+    assert stops("${b}s.n = std.bytes.find_byte(b, 2, 1, 1)", "requires_violation")
+    assert stops("${b}b.consume(4)", "bounds_check")
+    assert stops("${b}b.swap(0, 3)", "bounds_check")
+    assert stops("${b}b.put_u16_le(2, 1)", "bounds_check")
+    assert stops("s.n = std.num.clamp<u64>(1, 5, 2)", "requires_violation")
+    assert stops("s.n = std.i32.MIN.abs().to_u64()", "integer_overflow")
+    assert stops("let t = \"\"\n t.push_byte(200)", "requires_violation")
+}
+
+test "std that isn't known never passes" {
+    assert stops("s.n = num.min(1, 2)", "`num.min` is outside the files given")
+    assert stops("s.n = std.bytes.load_u48_le(\"abcdefgh\", 0)", "STOPPED")
+    assert stops("let b: Vec<u8> = [1]\n b.set(1, 2) ?? ()", "`set` at 1 of 1")
+    assert stops("let t = \"a\"\n t.push_scalar(65)", "the string method `push_scalar`")
+    assert stops("let xs: Vec<Option<u64>> = [.None, .Some(1)]\n xs.sort()", "`sort` of structs or enums")
+    assert stops("let t = \"a\".repeat(3)", "the string method `repeat`")
+}
