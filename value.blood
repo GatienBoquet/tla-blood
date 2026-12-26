@@ -69,6 +69,7 @@ pub fn wrap(t: str, n: u64) -> u64 {
     if signed(t) && (low >> (w - 1)) == 1 { low | (std.u64.MAX << w) } else { low }
 }
 
+/// Whether nothing at all tells `a` from `b`, the order in a Set or a Map included.
 pub fn same(a: V, b: V) -> bool {
     if a.k != b.k || a.kids.len() != b.kids.len() || a.ks.len() != b.ks.len() { return false }
     if a.k == VK.Int || a.k == VK.Bool || a.k == VK.Fn { return a.n == b.n }
@@ -78,8 +79,25 @@ pub fn same(a: V, b: V) -> bool {
     true
 }
 
+/// What `==` says. Unlike `same`, it ignores the order inside a Set or a Map.
+pub fn equal(a: V, b: V) -> bool {
+    if a.k != b.k || a.kids.len() != b.kids.len() { return false }
+    if a.k == VK.Set || (a.k == VK.Map && a.s != "OrderedMap") {
+        for i in 0..a.kids.len() {
+            let .Some(j) = (if a.k == VK.Set { find(b.kids, a.kids[i]) } else { find(b.ks, a.ks[i]) }) else { return false }
+            if !equal(a.kids[i], b.kids[j]) { return false }
+        }
+        return true
+    }
+    if a.kids.len() == 0 { return same(a, b) }
+    if a.k == VK.Case && a.s != b.s { return false }
+    for i in 0..a.ks.len() { if !equal(a.ks[i], b.ks[i]) { return false } }
+    for i in 0..a.kids.len() { if !equal(a.kids[i], b.kids[i]) { return false } }
+    true
+}
+
 pub fn find(vals: Vec<V>, v: V) -> Option<u64> {
-    for i in 0..vals.len() { if same(vals[i], v) { return .Some(i) } }
+    for i in 0..vals.len() { if equal(vals[i], v) { return .Some(i) } }
     .None
 }
 

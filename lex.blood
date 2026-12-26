@@ -109,6 +109,8 @@ priv fn scan(mut l: Lexer, to: u64) fails { Fault } {
             if text.starts_with("// tla-any ") {
                 let at = text.find(" = ") catch { _ => fail unsupported(l.line, "write `// tla-any NAME = VALUE | VALUE`") }
                 l.any.push(Any { name: text[11..at].trim().clone(), text: text[at + 3..].clone(), line: l.line })
+            } else if text.replace("/", " ").trim().starts_with("tla-any ") && text.contains(" = ") {
+                fail unsupported(l.line, "write `// tla-any NAME = VALUE | VALUE`, with two slashes and one space")
             }
             continue
         }

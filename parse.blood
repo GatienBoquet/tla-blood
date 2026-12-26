@@ -77,6 +77,14 @@ pub struct Prog {
     pub defs: Map<str, u64>
     /// Definitions that didn't parse, and why. That matters only if something uses them.
     pub broken: Map<str, str>
+    /// What went wrong in the last file. The model itself must be read in full.
+    pub bad: Vec<str>
+    /// Parts of the last file that aren't read, such as `impl`.
+    pub unread: Vec<str>
+    /// Types with their own `impl` of `Eq`, `Ord` or `Hash`, by short name.
+    pub custom: Set<str>
+    /// Nodes before this one belong to the prelude, which files may define again.
+    pub prelude: u64
     /// The answers given for outside calls, as expression nodes.
     pub any: Map<str, u64>
     /// Definitions of the last file, in order: the model.
@@ -88,13 +96,15 @@ pub struct Parser {
     i: u64 = 0
     ns: str = ""
     file: str = ""
+    /// Where each `namespace` line is.
+    spaces: Vec<(u64, str)> = []
     /// A `{` after a name opens a body here, not a struct literal.
     head: bool = false
     g: Prog
 }
 
 pub fn Prog.new() -> Prog {
-    Prog { nodes: [Node { k: .Nil, line: 0 }], defs: Map.new(), broken: Map.new(), any: Map.new(), model: [] }
+    Prog { nodes: [Node { k: .Nil, line: 0 }], defs: Map.new(), broken: Map.new(), bad: [], unread: [], custom: Set.new(), prelude: 0, any: Map.new(), model: [] }
 }
 
 /// Adds one file to `g`.
@@ -102,20 +112,27 @@ pub fn add_file(move g: Prog, src: str, file: str) -> Prog fails { Fault } {
     let (toks, any) = lex(src) catch { e => fail Fault { why: e.why, msg: "$file ${e.msg}" } }
     let p = Parser { toks: move toks, file: file.clone(), g: move g }
     p.g.model.clear()
+    p.g.bad.clear()
+    p.g.unread.clear()
     while !(p.toks[p.i].t == T.End) { item(mut p) }
     for a in any {
         let (more, _) = lex(a.text)?
         p.toks = move more
         p.i = 0
+        // Names in an answer mean what they mean where the line stands.
+        p.ns = ""
+        for i in 0..p.spaces.len() { if i == 0 || p.spaces[i].0 <= a.line { p.ns = p.spaces[i].1.clone() } }
         let kids: Vec<u64> = []
         while !(p.toks[p.i].t == T.End) {
             kids.push(answer(mut p) catch { e => fail Fault { why: e.why, msg: "$file line ${a.line}: in tla-any: ${e.msg}" } })
             if !eat(mut p, "|") { break }
         }
         if !(p.toks[p.i].t == T.End) || kids.len() == 0 { fail Fault { why: .Unsupported, msg: "$file line ${a.line}: this tla-any line doesn't parse" } }
-        let n = add(mut p, Node { k: .Arr, line: a.line, kids })
+        if p.g.any.contains(a.name) { fail Fault { why: .Unsupported, msg: "$file line ${a.line}: `${a.name}` has two tla-any lines. Put every answer on one" } }
+        let n = add(mut p, Node { k: .Arr, line: a.line, kids, ns: p.ns.clone() })
         p.g.any.insert(a.name.clone(), n)
     }
+    if file == "prelude" { p.g.prelude = p.g.nodes.len() }
     p.g
 }
 
@@ -204,27 +221,67 @@ priv fn skip_item(mut p: Parser, from: u64) {
     }
 }
 
+/// Records a definition that can't be used, and why.
+priv fn spoil(mut p: Parser, full: str, msg: str) {
+    p.g.bad.push("`$full` could not be read: ${p.file} $msg")
+    p.g.broken.insert(full.clone(), "${p.file} $msg")
+}
+
+/// Skips an item that isn't a plain definition, and keeps what a run must know about it.
+priv fn skip_other(mut p: Parser, what: str) {
+    let line = line_of(p)
+    let from = p.i
+    skip_item(mut p, from)
+    if what == "test" { return }
+    for w in "trait impl service layer bundle extern".split(" ") {
+        if w != what { continue }
+        p.g.unread.push("`$what` on line $line")
+        // `impl Eq for T {`: the trait comes before `for`, and the type after it.
+        let own = false
+        for i in from..p.i {
+            let s = p.toks[i].s.clone()
+            if s == "{" { return }
+            if s == "Eq" || s == "Ord" || s == "Hash" { own = true }
+            if what == "impl" && own && s == "for" {
+                let j = i + 1
+                while p.toks[j].t == T.Id && p.toks[j + 1].s == "." { j += 2 }
+                p.g.custom.insert(p.toks[j].s.clone())
+                return
+            }
+        }
+        return
+    }
+    spoil(mut p, "$what", "line $line: `$what` is not supported here")
+}
+
 priv fn item(mut p: Parser) {
+    let odd = ""
     while at(p, "@") {
         p.i += 1
-        let _ = try dotted(mut p)
+        let name = dotted(mut p) ?? ""
+        let from = p.i
         if at(p, "(") { skip_group(mut p) }
+        if name == "budget" { odd = "@budget" }
+        for i in from..p.i { if name == "overflow" && p.toks[i].s == "wrap" { odd = "@overflow(wrap)" } }
     }
     if eat(mut p, ";") { return }
     let from = p.i
     if !eat(mut p, "pub") { eat(mut p, "priv") }
     eat(mut p, "linear")
     if eat(mut p, "namespace") {
+        let line = line_of(p)
         p.ns = dotted(mut p) ?? ""
+        p.spaces.push((line, p.ns.clone()))
         return
     }
     let what = p.toks[p.i].s.clone()
     let known = what == "fn" || what == "struct" || what == "enum" || what == "type" || what == "const"
     if !known {
-        skip_item(mut p, p.i)
+        skip_other(mut p, what)
         return
     }
     p.i += 1
+    let line = line_of(p)
     let name = dotted(mut p) ?? "?"
     let full = if p.ns == "" { name.clone() } else { "${p.ns}.$name" }
     p.head = false
@@ -234,11 +291,13 @@ priv fn item(mut p: Parser) {
             p.g.nodes[n].ns = p.ns.clone()
             // Whether the definition is `pub`.
             if p.toks[from].s == "pub" { p.g.nodes[n].n = 1 }
+            if (p.g.defs.lookup(full) ?? 0) >= std.num.max(p.g.prelude, 1) { spoil(mut p, full, "line $line: it is defined twice") }
+            if what == "fn" && odd != "" { spoil(mut p, full, "line $line: `$odd` is not supported") }
             p.g.defs.insert(full.clone(), n)
             p.g.model.push(n)
         }
         .Err(e) => {
-            p.g.broken.insert(full, "${p.file} ${e.msg}")
+            spoil(mut p, full, e.msg)
             skip_item(mut p, from)
         }
     }
@@ -379,9 +438,10 @@ priv fn ty(mut p: Parser) -> u64 fails { Fault } {
         t = if kids.len() == 1 { kids[0] } else { add(mut p, Node { k: .Type, line, s: "()", kids }) }
     } else if eat(mut p, "[") {
         let a = ty(mut p)?
-        if eat(mut p, ";") { expr(mut p)? }
+        // `b` is the length of an array type.
+        let b = if eat(mut p, ";") { expr(mut p)? } else { 0 }
         need(mut p, "]")?
-        t = add(mut p, Node { k: .Type, line, s: "Vec", kids: [a] })
+        t = add(mut p, Node { k: .Type, line, s: "Vec", b, kids: [a], ns: p.ns.clone() })
     } else {
         let s = dotted(mut p)?
         let kids: Vec<u64> = []

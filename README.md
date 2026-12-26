@@ -47,7 +47,9 @@ A model is a Blood file. TLA-blood looks for three things in it:
 
 Overflow, out-of-bounds access, division by zero, a failed `assert` and a broken `requires` fail the run without any rule.
 
-Parameters take every value of their type. Integers go from 0 to 3, or -3 to 3 when signed. To choose, write a refined type: `type Slot = u64 where self < 2`.
+Parameters take every value of their type, within limits: integers go from 0 to 3, or -3 to 3 when signed, a `str` is `""`, `"a"` or `"b"`, and a `Vec` has up to 2 elements. To choose integers, write a refined type with both ends: `type Slot = u64 where self < 2`. A type whose values can't be listed stops the run.
+
+The report lists under `not run` the functions that take the state but are neither an action nor a rule.
 
 ## Check existing code
 
@@ -57,7 +59,7 @@ Put the code first and the model last:
 tla-blood pool.blood relay.blood pool_model.blood
 ```
 
-Give the model the same `namespace` as the code to reach its private functions. For calls that leave these files, such as the clock or a socket, list the possible answers in the model. Each one is explored:
+Give the model the same `namespace` as the code to reach its private functions. For calls that leave these files, such as the clock or a socket, list the possible answers in the model. Each one is explored. The call's arguments still run, but it changes none of them:
 
 ```blood
 // tla-any std.perf.now_ns = 0 | 99
@@ -79,7 +81,7 @@ This is version 0.2, and Blood itself is pre-alpha.
 
 - It interprets the source itself and doesn't use the Blood compiler. It doesn't check types or ownership: run `blood check` first.
 - Not supported: floats, block strings, traits and `impl`, services and layers, tasks, `ensures`, named arguments and most of `std`. `provide` runs only its body.
-- Code it can't run stops the search with status 1. It never counts as a pass. Definitions that can't be read matter only when something uses them.
+- Code it can't run stops the search with status 1. It never counts as a pass. A definition that can't be read, or that is defined twice, stops the run when it is in the model or when something uses it.
 - It checks safety only, not "this happens eventually". It doesn't generate TLA+ or prove anything.
 
 ## License

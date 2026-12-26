@@ -24,7 +24,7 @@ pub fn cross(lists: Vec<Vec<V>>) -> Vec<Vec<V>> fails { Fault } {
 }
 
 /// Every value of the type at `t`. Integers run from 0 to 3, or -3 to 3 when signed, unless a
-/// `where` rule says more. Strings are "", "a" and "b", and a Vec has up to 2 elements.
+/// `where` rule says which. Strings are "", "a" and "b", and a Vec has up to 2 elements.
 pub fn domain(g: Prog, t: u64, depth: u64) -> Vec<V> fails { Fault } {
     if depth > 8 { fail unlisted("the type refers to itself") }
     let name = g.nodes[t].s.clone()
@@ -51,13 +51,22 @@ pub fn domain(g: Prog, t: u64, depth: u64) -> Vec<V> fails { Fault } {
     }
     if name == "Vec" && kids.len() == 1 {
         let vals = domain(g, kids[0], depth + 1)?
+        if g.nodes[t].b != 0 {
+            let len = fixed(g, g.nodes[t].b, g.nodes[t].ns)?.n
+            if len > 64 { fail unlisted("this array is too long") }
+            let parts: Vec<Vec<V>> = []
+            for _ in 0..len { parts.push(vals.clone()) }
+            let all: Vec<V> = []
+            for row in cross(parts)? { all.push(list(row.clone())) }
+            return all
+        }
         let out: Vec<V> = [list([])]
         for v in vals { out.push(list([v.clone()])) }
         for row in cross([vals.clone(), vals])? { out.push(list(row.clone())) }
         return out
     }
     let d = resolve(g, g.nodes[t].ns, name) ?? fail unlisted("the values of `$name` can't be listed")
-    if g.nodes[d].k == K.Refined { return within(g, d)? }
+    if g.nodes[d].k == K.Refined { return within(g, d, depth)? }
     let out: Vec<V> = []
     if g.nodes[d].k == K.Struct {
         for row in cross(field_values(g, d, depth)?)? { out.push(V { k: .Rec, s: g.nodes[d].s.clone(), kids: row.clone() }) }
@@ -76,18 +85,119 @@ priv fn field_values(g: Prog, d: u64, depth: u64) -> Vec<Vec<V>> fails { Fault }
     out
 }
 
-/// The values from 0 to 256 that keep a refined type's rule.
-priv fn within(g: Prog, d: u64) -> Vec<V> fails { Fault } {
-    let t = g.nodes[g.nodes[d].c].s.clone()
-    if !is_int(t) { return domain(g, g.nodes[d].c, 0)? }
+/// The values that keep a refined type's rule.
+priv fn within(g: Prog, d: u64, depth: u64) -> Vec<V> fails { Fault } {
+    let chain: Vec<u64> = [d]
+    let c = g.nodes[d].c
+    while resolve(g, g.nodes[c].ns, g.nodes[c].s) is .Some(up) {
+        if g.nodes[up].k != K.Refined || chain.len() > 8 { break }
+        chain.push(up)
+        c = g.nodes[up].c
+    }
+    let t = g.nodes[c].s.clone()
     let out: Vec<V> = []
     let m = M.new()
-    m.enter(g.nodes[d].ns)
-    for n in 0..=256 {
-        let v = int(t, n)
-        m.steps = 0
-        if fits(t, n) && refined(g, mut m, d, v)? { out.push(move v) }
+    for v in if is_int(t) { candidates(g, t, chain, g.nodes[d].s)? } else { domain(g, c, depth + 1)? } {
+        m.reset()
+        if refined(g, mut m, d, v)? { out.push(v.clone()) }
     }
+    if out.len() == 0 { fail unlisted("no value that this checker tries fits `${g.nodes[d].s}`") }
     if out.len() > 128 { fail unlisted("`${g.nodes[d].s}` has too many values") }
     out
+}
+
+/// The most integers to try between two bounds of a rule.
+const MAX_SPAN: u64 = 5000
+
+/// Every integer of type `t` that could keep the rules in `chain`. The numbers a rule compares
+/// `self` with cut the type into spans, and a comparison gives one answer over a whole span.
+priv fn candidates(g: Prog, t: str, chain: Vec<u64>, name: str) -> Vec<V> fails { Fault } {
+    let cuts: Vec<u64> = []
+    for d in chain { if g.nodes[d].a != 0 { find_cuts(g, g.nodes[d].a, g.nodes[d].ns, mut cuts)? } }
+    // Flipping the top bit puts signed numbers in unsigned order.
+    let flip: u64 = if signed(t) { 1 << 63 } else { 0 }
+    let top: u64 = if signed(t) { (1 << (width(t) - 1)) - 1 } else if width(t) == 64 { std.u64.MAX } else { (1 << width(t)) - 1 }
+    let first: u64 = if signed(t) { ~top ^ flip } else { 0 }
+    let last = top ^ flip
+    let marks: Vec<u64> = []
+    for x in cuts { if x ^ flip >= first && x ^ flip <= last { marks.push(x ^ flip) } }
+    marks.sort()
+    let out: Vec<V> = []
+    let from = first
+    let more = true
+    for i in 0..=marks.len() {
+        if !more { break }
+        let at_end = i == marks.len()
+        if !at_end && marks[i] < from { continue }
+        if at_end || marks[i] > from {
+            let to = if at_end { last } else { marks[i] - 1 }
+            let maybe = true
+            for d in chain { if g.nodes[d].a != 0 && !may(g, g.nodes[d].a, g.nodes[d].ns, int(t, from ^ flip))?.0 { maybe = false } }
+            if maybe {
+                if to - from > MAX_SPAN { fail unlisted("`$name` has too many values to try: give both ends, as in `self >= 5 && self < 9`") }
+                for r in from..=to { out.push(int(t, r ^ flip)) }
+            }
+        }
+        if !at_end {
+            out.push(int(t, marks[i] ^ flip))
+            more = marks[i] < last
+            if more { from = marks[i] + 1 }
+        }
+    }
+    out
+}
+
+priv fn uses_self(g: Prog, n: u64) -> bool {
+    if n == 0 { return false }
+    if g.nodes[n].k == K.Id && g.nodes[n].s == "self" { return true }
+    for q in g.nodes[n].kids { if uses_self(g, q) { return true } }
+    uses_self(g, g.nodes[n].a) || uses_self(g, g.nodes[n].b) || uses_self(g, g.nodes[n].c)
+}
+
+/// For `self < X` or `X < self`, the node of `X`. Otherwise 0.
+priv fn bound_of(g: Prog, n: u64) -> u64 {
+    if g.nodes[n].k != K.Bin { return 0 }
+    let hit = false
+    for op in "< <= > >= == !=".split(" ") { if g.nodes[n].s == op { hit = true } }
+    if !hit { return 0 }
+    let a = g.nodes[n].a
+    let b = g.nodes[n].b
+    if g.nodes[a].k == K.Id && g.nodes[a].s == "self" && !uses_self(g, b) { return b }
+    if g.nodes[b].k == K.Id && g.nodes[b].s == "self" && !uses_self(g, a) { return a }
+    0
+}
+
+priv fn find_cuts(g: Prog, n: u64, ns: str, mut out: Vec<u64>) fails { Fault } {
+    if n == 0 { return }
+    let x = bound_of(g, n)
+    if x != 0 {
+        let v = fixed(g, x, ns)?
+        out.push(v.n)
+        return
+    }
+    if g.nodes[n].k != K.Bin && g.nodes[n].k != K.Un { return }
+    find_cuts(g, g.nodes[n].a, ns, mut out)?
+    find_cuts(g, g.nodes[n].b, ns, mut out)?
+}
+
+/// Whether the rule at `n` can be true, and can be false, in the span that `v` starts.
+priv fn may(g: Prog, n: u64, ns: str, v: V) -> (bool, bool) fails { Fault } {
+    let op = g.nodes[n].s.clone()
+    let x = bound_of(g, n)
+    if x != 0 {
+        let y = fixed(g, x, ns)?
+        let o = if g.nodes[g.nodes[n].a].s == "self" { order(v, y) } else { order(y, v) }
+        let yes = if op == "<" { o < 0 } else if op == "<=" { o <= 0 } else if op == ">" { o > 0 } else if op == ">=" { o >= 0 } else { (o == 0) == (op == "==") }
+        return (yes, !yes)
+    }
+    if g.nodes[n].k == K.Un && op == "!" {
+        let a = may(g, g.nodes[n].a, ns, v)?
+        return (a.1, a.0)
+    }
+    if g.nodes[n].k == K.Bin && (op == "&&" || op == "||") {
+        let a = may(g, g.nodes[n].a, ns, v)?
+        let b = may(g, g.nodes[n].b, ns, v)?
+        return if op == "&&" { (a.0 && b.0, a.1 || b.1) } else { (a.0 || b.0, a.1 && b.1) }
+    }
+    (true, true)
 }
