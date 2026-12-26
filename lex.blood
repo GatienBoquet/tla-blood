@@ -1,0 +1,203 @@
+namespace tla_blood
+
+/// What stops a run. `kind` 0: the program threw its own error. 1: a runtime TypeError,
+/// RangeError or ReferenceError. 2: code this checker does not support, which is never a pass.
+pub struct Fault {
+    pub kind: u8
+    pub msg: str
+}
+
+pub fn unsupported(line: u64, what: str) -> Fault {
+    Fault { kind: 2, msg: "line $line: $what" }
+}
+
+@derive(Copy, Eq)
+pub enum T {
+    Num
+    Str
+    Id
+    Op
+    End
+}
+
+pub struct Tok {
+    pub t: T
+    pub s: str
+    pub line: u64
+    /// A line break comes before this token.
+    pub nl: bool
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 128
+}
+
+const OPS: str = "=== !== **= ... &&= ||= ??= => == != <= >= && || ?? ?. ++ -- += -= *= /= %= **"
+
+priv fn op_at(src: str, i: u64, ops: Vec<str>) -> str from {} {
+    for op in ops {
+        if i + op.len() <= src.len() {
+            let same = true
+            for k in 0..op.len() {
+                if src.byte(i + k) != op.byte(k) { same = false }
+            }
+            if same { return op.clone() }
+        }
+    }
+    src[i..i + 1].clone()
+}
+
+/// Splits TypeScript source into tokens.
+pub fn lex(src: str) -> Vec<Tok> fails { Fault } {
+    let out: Vec<Tok> = []
+    let ops = OPS.split(" ")
+    let line: u64 = 1
+    lex_range(src, 0, src.len(), ops, mut line, mut out)?
+    out.push(Tok { t: .End, s: "end of file", line, nl: true })
+    out
+}
+
+const TAGS: str = "@always @eventually @leadsTo @fair @view @symmetric @refines @throws @constraint"
+
+priv fn comment_ok(text: str, line: u64) fails { Fault } {
+    for tag in TAGS.split(" ") {
+        if text.contains(tag) {
+            fail unsupported(line, "the $tag tag is not supported yet")
+        }
+    }
+}
+
+priv fn push_op(mut out: Vec<Tok>, s: str, line: u64, nl: bool) {
+    out.push(Tok { t: .Op, s: s.clone(), line, nl })
+}
+
+priv fn lex_range(src: str, from: u64, to: u64, ops: Vec<str>, mut line: u64, mut out: Vec<Tok>) fails { Fault } {
+    let i: u64 = from
+    let nl = false
+    while i < to {
+        let c = src.byte(i)
+        if c == '\n' {
+            line += 1
+            nl = true
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < to && src.byte(i + 1) == '/' {
+            let start = i
+            while i < to && src.byte(i) != '\n' { i += 1 }
+            comment_ok(src[start..i], line)?
+            continue
+        }
+        if c == '/' && i + 1 < to && src.byte(i + 1) == '*' {
+            let start = i
+            let at = line
+            i += 2
+            while i + 1 < to && !(src.byte(i) == '*' && src.byte(i + 1) == '/') {
+                if src.byte(i) == '\n' {
+                    line += 1
+                    nl = true
+                }
+                i += 1
+            }
+            if i + 1 >= to { fail unsupported(at, "this comment never ends") }
+            i += 2
+            comment_ok(src[start..i], at)?
+            continue
+        }
+        if is_digit(c) {
+            let start = i
+            while i < to && (is_word(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            out.push(Tok { t: .Num, s: src[start..i].clone().replace("_", "").clone(), line, nl })
+            nl = false
+            continue
+        }
+        if is_word(c) {
+            let start = i
+            while i < to && is_word(src.byte(i)) { i += 1 }
+            out.push(Tok { t: .Id, s: src[start..i].clone(), line, nl })
+            nl = false
+            continue
+        }
+        if c == '"' || c == '\'' {
+            i += 1
+            let text = std.bytes.Bytes.new()
+            while i < to && src.byte(i) != c {
+                if src.byte(i) == '\n' { fail unsupported(line, "this string never ends") }
+                escaped(src, to, mut i, line, mut text)?
+            }
+            if i >= to { fail unsupported(line, "this string never ends") }
+            i += 1
+            out.push(Tok { t: .Str, s: text.to_str() ?? "", line, nl })
+            nl = false
+            continue
+        }
+        if c == '`' {
+            // `a${b}c` becomes ("a" + (b) + "c").
+            i += 1
+            push_op(mut out, "(", line, nl)
+            let text = std.bytes.Bytes.new()
+            while i < to && src.byte(i) != '`' {
+                if src.byte(i) == '$' && i + 1 < to && src.byte(i + 1) == '{' {
+                    out.push(Tok { t: .Str, s: text.to_str() ?? "", line, nl: false })
+                    text.clear()
+                    i += 2
+                    let start = i
+                    let depth: u64 = 1
+                    while i < to && depth > 0 {
+                        let d = src.byte(i)
+                        if d == '`' { fail unsupported(line, "a template inside a template is not supported") }
+                        if d == '{' { depth += 1 }
+                        if d == '}' { depth -= 1 }
+                        i += 1
+                    }
+                    if depth > 0 { fail unsupported(line, "this template never ends") }
+                    push_op(mut out, "+", line, false)
+                    push_op(mut out, "(", line, false)
+                    lex_range(src, start, i - 1, ops, mut line, mut out)?
+                    push_op(mut out, ")", line, false)
+                    push_op(mut out, "+", line, false)
+                } else {
+                    if src.byte(i) == '\n' { line += 1 }
+                    escaped(src, to, mut i, line, mut text)?
+                }
+            }
+            if i >= to { fail unsupported(line, "this template never ends") }
+            i += 1
+            out.push(Tok { t: .Str, s: text.to_str() ?? "", line, nl: false })
+            push_op(mut out, ")", line, false)
+            nl = false
+            continue
+        }
+        let op = op_at(src, i, ops)
+        i += op.len()
+        out.push(Tok { t: .Op, s: op, line, nl })
+        nl = false
+    }
+}
+
+priv fn escaped(src: str, to: u64, mut i: u64, line: u64, mut text: std.bytes.Bytes) fails { Fault } {
+    let c = src.byte(i)
+    i += 1
+    if c != '\\' {
+        text.push_byte(c)
+        return
+    }
+    if i >= to { fail unsupported(line, "this string never ends") }
+    let e = src.byte(i)
+    i += 1
+    if e == 'n' {
+        text.push_byte('\n')
+    } else if e == 't' {
+        text.push_byte('\t')
+    } else if e == '\\' || e == '"' || e == '\'' || e == '`' || e == '$' {
+        text.push_byte(e)
+    } else {
+        fail unsupported(line, "this string escape is not supported")
+    }
+}

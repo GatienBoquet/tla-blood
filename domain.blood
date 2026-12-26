@@ -1,0 +1,178 @@
+namespace tla_blood
+
+/// The most values one type, or one function's argument lists, may have.
+const MAX_VALUES: u64 = 100000
+
+/// Kind 4: a type whose values can't be listed. The caller decides whether that is fatal.
+priv fn unlisted(why: str) -> Fault { Fault { kind: 4, msg: why.clone() } }
+
+/// Every way to pick one string from each list, joined in order.
+pub fn cross(lists: Vec<Vec<str>>) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = [""]
+    for list in lists {
+        if out.len() * list.len() > MAX_VALUES { fail unlisted("it has more than $MAX_VALUES values") }
+        let next: Vec<str> = []
+        for head in out {
+            for tail in list { next.push("$head$tail") }
+        }
+        out = move next
+    }
+    out
+}
+
+/// The empty choice, or one of `list`, for each key.
+priv fn partial(tag: str, keys: Vec<str>, list: Vec<str>) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = [""]
+    let sizes: Vec<u64> = [0]
+    for key in keys {
+        if out.len() * (list.len() + 1) > MAX_VALUES { fail unlisted("it has more than $MAX_VALUES values") }
+        let n = out.len()
+        for i in 0..n {
+            for v in list {
+                out.push("${out[i]}$key$v")
+                sizes.push(sizes[i] + 1)
+            }
+        }
+    }
+    let done: Vec<str> = []
+    for i in 0..out.len() { done.push("$tag${sizes[i]};${out[i]}") }
+    done
+}
+
+/// Every value of the type at `t`, encoded. Unbounded types get small bounds: numbers from -3
+/// to 3, the strings "", "a" and "b", and arrays up to 3 long.
+pub fn domain(p: Prog, t: u64, depth: u64) -> Vec<str> fails { Fault } {
+    if t == 0 { fail unlisted("it has no type") }
+    if depth > 16 { fail unlisted("its type refers to itself") }
+    let kids = p.nodes[t].kids.clone()
+    match p.nodes[t].k {
+        .TLit => {
+            let m = M.new()
+            let v = eval(p, mut m, p.nodes[t].a, 0)?
+            [code(m, v)?]
+        }
+        .TUnion => {
+            let out: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            for k in kids {
+                for v in domain(p, k, depth + 1)? {
+                    if seen.insert(v.clone()) { out.push(v.clone()) }
+                }
+            }
+            out
+        }
+        .TArr => lists_of(domain(p, p.nodes[t].a, depth + 1)?)?
+        .TTuple => {
+            let parts: Vec<Vec<str>> = [["a${kids.len()};"]]
+            for k in kids { parts.push(domain(p, k, depth + 1)?) }
+            cross(parts)?
+        }
+        .TObj => {
+            // An optional field is either absent or one of its type's values.
+            let heads: Vec<(u64, str)> = [(0, "")]
+            for k in kids {
+                let key = ""
+                put_str(p.nodes[k].s, mut key)
+                let vals = domain(p, p.nodes[k].a, depth + 1)?
+                if heads.len() * (vals.len() + 1) > MAX_VALUES { fail unlisted("it has more than $MAX_VALUES values") }
+                let next: Vec<(u64, str)> = []
+                for h in heads {
+                    if p.nodes[k].n == 1 { next.push((h.0, h.1.clone())) }
+                    for v in vals { next.push((h.0 + 1, "${h.1}$key$v")) }
+                }
+                heads = move next
+            }
+            let out: Vec<str> = []
+            for h in heads { out.push("o${h.0};${h.1}") }
+            out
+        }
+        .TName => named(p, p.nodes[t].s, kids, depth)?
+        .TOther => fail unlisted("its type is ${p.nodes[t].s}")
+        _ => fail unlisted("its type is not supported")
+    }
+}
+
+priv fn lists_of(vals: Vec<str>) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = ["a0;"]
+    let parts: Vec<Vec<str>> = []
+    for n in 1..=3 {
+        parts.push(vals.clone())
+        let some = cross(parts)?
+        if out.len() + some.len() > MAX_VALUES { fail unlisted("it has more than $MAX_VALUES values") }
+        for body in some { out.push("a$n;$body") }
+    }
+    out
+}
+
+priv fn named(p: Prog, name: str, kids: Vec<u64>, depth: u64) -> Vec<str> fails { Fault } {
+    if name == "number" { return ["d0;", "d1;", "d2;", "d3;", "d-1;", "d-2;", "d-3;"] }
+    if name == "string" { return ["s0;", "s1;a", "s1;b"] }
+    if name == "boolean" { return ["f", "t"] }
+    if name == "void" { return ["u"] }
+    if name == "never" { return [] }
+    if p.types.lookup(name) is .Some(t) { return domain(p, t, depth + 1)? }
+    if (name == "Array" || name == "ReadonlyArray") && kids.len() == 1 {
+        return lists_of(domain(p, kids[0], depth + 1)?)?
+    }
+    if (name == "Set" || name == "ReadonlySet") && kids.len() == 1 {
+        return partial("S", domain(p, kids[0], depth + 1)?, [""])?
+    }
+    if (name == "Map" || name == "ReadonlyMap") && kids.len() == 2 {
+        return partial("M", domain(p, kids[0], depth + 1)?, domain(p, kids[1], depth + 1)?)?
+    }
+    if name == "Readonly" && kids.len() == 1 { return domain(p, kids[0], depth + 1)? }
+    if name == "Record" && kids.len() == 2 {
+        let keys: Vec<str> = []
+        for k in domain(p, kids[0], depth + 1)? {
+            let m = M.new()
+            let i: u64 = 0
+            let seen: Vec<u64> = []
+            let v = decode(mut m, k, mut i, mut seen)
+            let key = ""
+            put_str(text(m, v), mut key)
+            keys.push(move key)
+        }
+        let vals = domain(p, kids[1], depth + 1)?
+        if p.nodes[kids[0]].s == "string" { return partial("o", keys, vals)? }
+        // Every key of a union is present.
+        let parts: Vec<Vec<str>> = [["o${keys.len()};"]]
+        for key in keys {
+            parts.push([key.clone()])
+            parts.push(vals.clone())
+        }
+        return cross(parts)?
+    }
+    fail unlisted("the values of its type `$name` can't be listed")
+}
+
+/// Encodes one value on its own.
+pub fn code(m: M, v: V) -> str fails { Fault } {
+    let out = ""
+    let seen: Vec<u64> = []
+    encode(m, v, mut seen, mut out)?
+    out
+}
+
+/// Every argument list for the function at `f`, each one encoded.
+pub fn arg_lists(p: Prog, f: u64) -> Vec<str> fails { Fault } {
+    let parts: Vec<Vec<str>> = []
+    for q in p.nodes[f].kids {
+        let name = if p.nodes[p.nodes[q].a].k == K.Id { p.nodes[p.nodes[q].a].s.clone() } else { "a destructured one" }
+        if p.nodes[q].n == 1 { fail unlisted("its parameter $name is a rest parameter") }
+        let vals: Vec<str> = []
+        let d = p.nodes[p.nodes[q].b].k
+        if p.nodes[q].c == 0 && (d == K.Num || d == K.Str || d == K.Bool) {
+            vals = named(p, if d == K.Num { "number" } else if d == K.Str { "string" } else { "boolean" }, [], 0)?
+        } else {
+            vals = domain(p, p.nodes[q].c, 0) catch {
+                Fault { kind, msg } if kind == 4 => fail unlisted("parameter $name: $msg")
+                _ => ?
+            }
+        }
+        if p.nodes[q].n == 2 || p.nodes[q].b != 0 {
+            if !vals.contains("u") { vals.push("u") }
+        }
+        parts.push(move vals)
+    }
+    cross(parts)?
+}

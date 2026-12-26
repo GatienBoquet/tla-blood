@@ -1,0 +1,78 @@
+namespace tla_blood
+
+fn status(src: str) -> u8 { check(src, "t.ts", Config {}).status }
+
+fn says(src: str, want: str) -> bool { check(src, "t.ts", Config {}).text.contains(want) }
+
+test "a template literal becomes a concatenation" {
+    let s = ""
+    for t in lex("let a = `x$${b+1}y` // c\n a ??= 1.5")? { s.push("${t.s} ") }
+    assert s == "let a = ( x + ( b + 1 ) + y ) a ??= 1.5 end of file "
+}
+
+test "a broken rule gives the shortest trace" {
+    let src = "let n = 0; export const up = () => { n += 1 }; export const low = () => n < 2"
+    assert status(src) == 12
+    assert says(src, "3. up()\n       n = 2")
+    assert !says(src, "4. up()")
+}
+
+test "a guard keeps the state finite" {
+    assert says("let n = 0; export const up = () => { if (n < 2) n += 1 }; export const low = () => n < 3", "PASS  3 states, 2 steps, depth 3")
+}
+
+test "two names can share one object, and the state remembers it" {
+    let src = "let a = [{ v: 0 }]; let b = a[0]; export const set = () => { b.v = 1 }; export const ok = () => a[0].v === 0"
+    assert status(src) == 12
+}
+
+test "a write through a found element is a step" {
+    let src = "let xs = [{ v: 0 }]; export const set = () => { const x = xs.find((e) => e.v === 0); if (x) x.v = 7 }; export const ok = () => xs[0].v !== 7"
+    assert status(src) == 12
+}
+
+test "a let with no value starts at each value of its type" {
+    assert says("let a: 0 | 1 | 2; let b: boolean; export const ok = () => a < 3", "PASS  6 states")
+}
+
+test "type bounds" {
+    let g = parse("type A = boolean[]; type B = Set<boolean>; type C = Map<string, boolean>; type D = Record<\"x\" | \"y\", number>; type E = { a?: 1 | 2; b: boolean }; type F = [boolean, 1 | 2]")?
+    assert domain(g, g.types.get("A")?, 0)?.len() == 15
+    assert domain(g, g.types.get("B")?, 0)?.len() == 4
+    assert domain(g, g.types.get("C")?, 0)?.len() == 27
+    assert domain(g, g.types.get("D")?, 0)?.len() == 49
+    assert domain(g, g.types.get("E")?, 0)?.len() == 6
+    assert domain(g, g.types.get("F")?, 0)?.len() == 4
+}
+
+test "a crash fails the run, and an error of its own does not" {
+    assert status("let u: { x: 1 } | null; export const go = () => u.x") == 12
+    let own = "let n = 0; export const go = () => { n = 1; throw new Error(\"no\") }"
+    assert status(own) == 0
+    assert check(own, "t.ts", Config { strict: true }).status == 12
+}
+
+test "a deadlock only counts when asked" {
+    let src = "let n = 0; export const go = () => { n = 1 }"
+    assert status(src) == 0
+    assert check(src, "t.ts", Config { deadlock: true }).status == 11
+}
+
+test "code outside the subset never passes" {
+    assert status("export const ok = () => mystery()") == 1
+    assert status("let n = 0; export const f = () => { try { mystery() } catch { n = 1 } }") == 1
+    assert status("/** @eventually */ export const ok = () => true") == 1
+    assert status("let n = 0; export async function f() { n = 1 }") == 1
+    assert status("let n = 0; export const f = () => { while (true) { n = 0 } }") == 1
+    assert status("let n = 0; export const f = () => { n = 1; return true }") == 1
+    assert status("") == 1
+}
+
+test "a skipped function is reported" {
+    assert says("export const ok = () => true; export const f = (x) => x", "skipped     f: parameter x: it has no type")
+}
+
+test "a search that hits its limit does not pass" {
+    let r = check("let n = 0; export const up = () => { n += 1 }", "t.ts", Config { max_states: 20 })
+    assert r.status == 1 && r.text.contains("incomplete")
+}

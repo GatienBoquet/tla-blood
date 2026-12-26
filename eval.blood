@@ -1,0 +1,826 @@
+namespace tla_blood
+
+@derive(Copy, Eq)
+enum Flow {
+    Next
+    Break
+    Continue
+    Return
+}
+
+const MAX_STEPS: u64 = 1000000
+const MAX_DEPTH: u64 = 200
+const MAX_LEN: u64 = 10000
+
+fn engine(msg: str) -> Fault { Fault { kind: 1, msg: msg.clone() } }
+
+priv fn line_at(p: Prog, n: u64) -> u64 { p.nodes[n].line }
+
+fn M.scope(mut m: M, parent: u64) -> u64 {
+    m.scopes.push(Scope { parent, names: [], vals: [], consts: [] })
+    m.scopes.len() - 1
+}
+
+fn M.define(mut m: M, env: u64, name: str, move v: V, is_const: bool) {
+    m.scopes[env].names.push(name.clone())
+    m.scopes[env].vals.push(move v)
+    m.scopes[env].consts.push(is_const)
+}
+
+priv fn M.find(m: M, env: u64, name: str) -> Option<(u64, u64)> {
+    let e = env
+    while true {
+        if key_of(m.scopes[e].names, name) is .Some(i) { return .Some((e, i)) }
+        if e == 0 { break }
+        e = m.scopes[e].parent
+    }
+    .None
+}
+
+fn text(m: M, v: V) -> str {
+    match v {
+        .Str(s) => s.clone()
+        .Ref(r) => {
+            if !(m.heap[r].h == H.Arr) { return "[object Object]" }
+            let parts: Vec<str> = []
+            for i in 0..m.heap[r].vals.len() {
+                let x = m.heap[r].vals[i].clone()
+                parts.push(if x is .Undef | .Null { "" } else { text(m, x) })
+            }
+            std.text.join(parts, ",")
+        }
+        _ => show(m, v, 0)
+    }
+}
+
+fn number(v: V) -> f64 {
+    match v {
+        .Num(x) => x
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Null => 0.0
+        .Str(s) => if s.trim().len() == 0 { 0.0 } else { std.num.parse_f64(s.trim()) ?? (0.0 / 0.0) }
+        _ => 0.0 / 0.0
+    }
+}
+
+priv fn tick(mut m: M, p: Prog, n: u64) fails { Fault } {
+    m.steps += 1
+    if m.steps > MAX_STEPS { fail unsupported(line_at(p, n), "one call ran more than $MAX_STEPS steps: is this loop endless?") }
+}
+
+/// The values `for of` and spread visit.
+priv fn items(mut m: M, v: V, line: u64) -> Vec<V> fails { Fault } {
+    match v {
+        .Str(s) => {
+            let out: Vec<V> = []
+            for i in 0..s.len() {
+                if s.byte(i) >= 128 { fail unsupported(line, "only ASCII strings can be iterated") }
+                out.push(.Str(s[i..i + 1].clone()))
+            }
+            out
+        }
+        .Ref(r) => {
+            if m.heap[r].h == H.Obj { fail engine("TypeError: object is not iterable") }
+            if m.heap[r].h == H.Map { return pairs(mut m, r) }
+            m.heap[r].vals.clone()
+        }
+        _ => fail engine("TypeError: ${show(m, v, 0)} is not iterable")
+    }
+}
+
+priv fn pairs(mut m: M, r: u64) -> Vec<V> {
+    let out: Vec<V> = []
+    for i in 0..m.heap[r].vals.len() {
+        let k = if m.heap[r].h == H.Map { m.heap[r].ks[i].clone() } else { V.Str(m.heap[r].keys[i].clone()) }
+        let v = m.heap[r].vals[i].clone()
+        out.push(m.array([k, v]))
+    }
+    out
+}
+
+/// Binds a declaration's pattern in `env`.
+fn bind_pat(p: Prog, mut m: M, pat: u64, move v: V, env: u64, is_const: bool) fails { Fault } {
+    let line = line_at(p, pat)
+    match p.nodes[pat].k {
+        .Id => m.define(env, p.nodes[pat].s, move v, is_const)
+        .Assign => {
+            let x = if v is .Undef { eval(p, mut m, p.nodes[pat].b, env)? } else { v.clone() }
+            bind_pat(p, mut m, p.nodes[pat].a, move x, env, is_const)?
+        }
+        .Arr => {
+            let xs = items(mut m, v, line)?
+            for i in 0..p.nodes[pat].kids.len() {
+                let q = p.nodes[pat].kids[i]
+                if p.nodes[q].k == K.Spread {
+                    let rest: Vec<V> = []
+                    for j in i..xs.len() { rest.push(xs[j].clone()) }
+                    let arr = m.array(move rest)
+                    bind_pat(p, mut m, p.nodes[q].a, move arr, env, is_const)?
+                } else {
+                    let x = if i < xs.len() { xs[i].clone() } else { V.Undef }
+                    bind_pat(p, mut m, q, move x, env, is_const)?
+                }
+            }
+        }
+        .Obj => {
+            for i in 0..p.nodes[pat].kids.len() {
+                let q = p.nodes[pat].kids[i]
+                if p.nodes[q].k == K.Spread || p.nodes[q].b != 0 {
+                    fail unsupported(line, "this destructuring pattern is not supported")
+                }
+                let x = member(m, v, p.nodes[q].s, line)?
+                bind_pat(p, mut m, p.nodes[q].a, move x, env, is_const)?
+            }
+        }
+        _ => fail unsupported(line, "this destructuring pattern is not supported")
+    }
+}
+
+/// An array index written as a property name.
+priv fn index_key(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 15 { return .None }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return .None }
+    }
+    if s.len() > 1 && s.byte(0) == '0' { return .None }
+    .Some(std.num.parse_u64(s) ?? 0)
+}
+
+priv fn is_number(s: str) -> bool {
+    let c = if s.len() > 0 && s.byte(0) == '-' { s[1..].clone() } else { s.clone() }
+    c == "NaN" || c == "Infinity" || (c.len() > 0 && c.byte(0) >= '0' && c.byte(0) <= '9')
+}
+
+/// Reads `v.name`.
+priv fn member(m: M, v: V, name: str, line: u64) -> V fails { Fault } {
+    match v {
+        .Undef => fail engine("TypeError: Cannot read properties of undefined (reading '$name')")
+        .Null => fail engine("TypeError: Cannot read properties of null (reading '$name')")
+        .Str(s) => {
+            if name == "length" { return .Num(s.len().to_f64()) }
+            if index_key(name) is .Some(i) {
+                return if i < s.len() { V.Str(s[i..i + 1].clone()) } else { V.Undef }
+            }
+            fail unsupported(line, "the string property `$name` is not supported")
+        }
+        .Ref(r) => {
+            let h = m.heap[r].h
+            if h == H.Obj {
+                if key_of(m.heap[r].keys, name) is .Some(i) { return m.heap[r].vals[i].clone() }
+                return .Undef
+            }
+            if (h == H.Arr && name == "length") || (!(h == H.Arr) && name == "size") {
+                return .Num(m.heap[r].vals.len().to_f64())
+            }
+            if h == H.Arr && index_key(name).is_some() {
+                let i = std.num.parse_u64(name) ?? 0
+                return if i < m.heap[r].vals.len() { m.heap[r].vals[i].clone() } else { V.Undef }
+            }
+            if h == H.Arr && is_number(name) { return .Undef }
+            fail unsupported(line, "the property `$name` is not supported here")
+        }
+        _ => fail unsupported(line, "reading `$name` from ${show(m, v, 0)} is not supported")
+    }
+}
+
+priv fn set_member(mut m: M, target: V, name: str, move v: V, line: u64) fails { Fault } {
+    match target {
+        .Undef => fail engine("TypeError: Cannot set properties of undefined (setting '$name')")
+        .Null => fail engine("TypeError: Cannot set properties of null (setting '$name')")
+        .Ref(r) => {
+            let h = m.heap[r].h
+            if h == H.Obj {
+                if key_of(m.heap[r].keys, name) is .Some(i) {
+                    m.heap[r].vals[i] = move v
+                } else {
+                    if index_key(name).is_some() && m.heap[r].keys.len() > 0 {
+                        // Integer keys come first, in ascending order, in JavaScript.
+                        let i: u64 = 0
+                        let want = std.num.parse_u64(name) ?? 0
+                        while i < m.heap[r].keys.len() && (std.num.parse_u64(m.heap[r].keys[i]) ?? std.u64.MAX) < want { i += 1 }
+                        let keys = m.heap[r].keys.clone()
+                        let vals = m.heap[r].vals.clone()
+                        m.heap[r].keys.clear()
+                        m.heap[r].vals.clear()
+                        for j in 0..=keys.len() {
+                            if j == i {
+                                m.heap[r].keys.push(name.clone())
+                                m.heap[r].vals.push(v.clone())
+                            }
+                            if j < keys.len() {
+                                m.heap[r].keys.push(keys[j].clone())
+                                m.heap[r].vals.push(vals[j].clone())
+                            }
+                        }
+                        return
+                    }
+                    m.heap[r].keys.push(name.clone())
+                    m.heap[r].vals.push(move v)
+                }
+                return
+            }
+            if h == H.Arr && index_key(name).is_some() {
+                let i = std.num.parse_u64(name) ?? 0
+                if i > m.heap[r].vals.len() { fail unsupported(line, "writing past an array's end leaves holes, which are not supported") }
+                if i == m.heap[r].vals.len() { m.heap[r].vals.push(move v) } else { m.heap[r].vals[i] = move v }
+                return
+            }
+            if h == H.Arr && name == "length" && v is .Num(x) && x == 0.0 {
+                m.heap[r].vals.clear()
+                return
+            }
+            fail unsupported(line, "writing the property `$name` is not supported here")
+        }
+        _ => fail unsupported(line, "writing `$name` on this value is not supported")
+    }
+}
+
+priv fn binary_op(m: M, op: str, a: V, b: V, line: u64) -> V fails { Fault } {
+    if op == "===" { return .Bool(same(a, b)) }
+    if op == "!==" { return .Bool(!same(a, b)) }
+    if op == "==" || op == "!=" {
+        let an = a is .Undef | .Null
+        let bn = b is .Undef | .Null
+        let kinds = (a is .Num(_) && b is .Num(_)) || (a is .Str(_) && b is .Str(_)) || (a is .Bool(_) && b is .Bool(_))
+        if !an && !bn && !kinds { fail unsupported(line, "`$op` between different types is not supported: use `${op}=`") }
+        let eq = if an || bn { an && bn } else { same(a, b) }
+        return .Bool(if op == "==" { eq } else { !eq })
+    }
+    if op == "in" {
+        if b is .Ref(r) {
+            let name = text(m, a)
+            if m.heap[r].h == H.Obj { return .Bool(key_of(m.heap[r].keys, name).is_some()) }
+        }
+        fail unsupported(line, "`in` is only supported on plain objects")
+    }
+    if op == "instanceof" { fail unsupported(line, "`instanceof` is not supported") }
+    if op == "+" && (a is .Str(_) | .Ref(_) || b is .Str(_) | .Ref(_)) {
+        let s = text(m, a)
+        s.push(text(m, b))
+        return .Str(s)
+    }
+    if (a is .Ref(_) | .Fn(_, _)) || (b is .Ref(_) | .Fn(_, _)) { fail unsupported(line, "`$op` on an object is not supported") }
+    if a is .Str(x) && b is .Str(y) {
+        let o = x.cmp(y)
+        if op == "<" { return .Bool(o is .Less) }
+        if op == ">" { return .Bool(o is .Greater) }
+        if op == "<=" { return .Bool(!(o is .Greater)) }
+        if op == ">=" { return .Bool(!(o is .Less)) }
+    }
+    let x = number(a)
+    let y = number(b)
+    if op == "<" { return .Bool(x < y) }
+    if op == ">" { return .Bool(x > y) }
+    if op == "<=" { return .Bool(x <= y) }
+    if op == ">=" { return .Bool(x >= y) }
+    if op == "+" { return .Num(x + y) }
+    if op == "-" { return .Num(x - y) }
+    if op == "*" { return .Num(x * y) }
+    if op == "/" { return .Num(x / y) }
+    if op == "%" {
+        if y == 0.0 || x.is_nan() || y.is_nan() { return .Num(0.0 / 0.0) }
+        if x.to_i64().to_f64() == x && y.to_i64().to_f64() == y { return .Num((x.to_i64() % y.to_i64()).to_f64()) }
+        fail unsupported(line, "`%` on fractions is not supported")
+    }
+    if op == "**" {
+        if y >= 0.0 && y <= 1024.0 && y.to_u64().to_f64() == y {
+            let r = 1.0
+            for _ in 0..y.to_u64() { r = r * x }
+            return .Num(r)
+        }
+        fail unsupported(line, "`**` needs a small whole exponent")
+    }
+    fail unsupported(line, "the operator `$op` is not supported")
+}
+
+/// Stores into a name, a property or an element. `base` and `key` were evaluated already.
+struct Place {
+    base: V
+    key: str
+}
+
+priv fn place(p: Prog, mut m: M, n: u64, env: u64) -> Place fails { Fault } {
+    let k = p.nodes[n].k
+    if k == K.Id { return Place { base: .Undef, key: p.nodes[n].s.clone() } }
+    if k == K.Member { return Place { base: eval(p, mut m, p.nodes[n].a, env)?, key: p.nodes[n].s.clone() } }
+    if k == K.Index {
+        let base = eval(p, mut m, p.nodes[n].a, env)?
+        let key = eval(p, mut m, p.nodes[n].b, env)?
+        return Place { base, key: text(m, key) }
+    }
+    fail unsupported(line_at(p, n), "this assignment target is not supported")
+}
+
+priv fn load(p: Prog, m: M, n: u64, at: Place, env: u64) -> V fails { Fault } {
+    if !(p.nodes[n].k == K.Id) { return member(m, at.base, at.key, line_at(p, n))? }
+    if m.find(env, at.key) is .Some(w) { return m.scopes[w.0].vals[w.1].clone() }
+    fail engine("ReferenceError: ${at.key} is not defined")
+}
+
+priv fn store(p: Prog, mut m: M, n: u64, at: Place, move v: V, env: u64) fails { Fault } {
+    if !(p.nodes[n].k == K.Id) {
+        set_member(mut m, at.base, at.key, move v, line_at(p, n))?
+        return
+    }
+    if m.find(env, at.key) is .Some(w) {
+        if m.scopes[w.0].consts[w.1] { fail engine("TypeError: Assignment to constant variable.") }
+        m.scopes[w.0].vals[w.1] = move v
+        return
+    }
+    fail engine("ReferenceError: ${at.key} is not defined")
+}
+
+/// Whether a `?.` in the chain at `n` met null or undefined is carried by this fault message.
+const SHORT: str = "\x00short"
+
+fn eval(p: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
+    tick(mut m, p, n)?
+    let k = p.nodes[n].k
+    if k == K.Member || k == K.Index || k == K.Call {
+        return chain(p, mut m, n, env) catch {
+            Fault { kind, msg } if kind == 3 => V.Undef
+            _ => ?
+        }
+    }
+    let line = p.nodes[n].line
+    let a = p.nodes[n].a
+    let b = p.nodes[n].b
+    match k {
+        .Num => .Num(p.nodes[n].num)
+        .Str => .Str(p.nodes[n].s.clone())
+        .Bool => .Bool(p.nodes[n].n == 1)
+        .Null => .Null
+        .Undef => .Undef
+        .Id => {
+            let name = p.nodes[n].s.clone()
+            if m.find(env, name) is .Some(w) { return m.scopes[w.0].vals[w.1].clone() }
+            if name == "NaN" { return .Num(0.0 / 0.0) }
+            if name == "Infinity" { return .Num(1.0 / 0.0) }
+            fail unsupported(line, "the name `$name` is not defined in this file")
+        }
+        .Arr => {
+            let vals = eval_list(p, mut m, n, env)?
+            m.array(move vals)
+        }
+        .Obj => {
+            let o = m.alloc(.Obj, [], [], [])
+            for i in 0..p.nodes[n].kids.len() {
+                let q = p.nodes[n].kids[i]
+                let v = eval(p, mut m, p.nodes[q].a, env)?
+                if p.nodes[q].k == K.Spread {
+                    assign_all(mut m, o, v, line)?
+                } else {
+                    let key = p.nodes[q].s.clone()
+                    if p.nodes[q].b != 0 {
+                        let kv = eval(p, mut m, p.nodes[q].b, env)?
+                        key = text(m, kv)
+                    }
+                    set_member(mut m, o, key, move v, line)?
+                }
+            }
+            o
+        }
+        .Fn => .Fn(n, env)
+        .New => construct(p, mut m, n, env)?
+        .Cond => {
+            let c = eval(p, mut m, a, env)?
+            eval(p, mut m, if truthy(c) { b } else { p.nodes[n].c }, env)?
+        }
+        .Log => {
+            let x = eval(p, mut m, a, env)?
+            if goes_on(p.nodes[n].s, x) { eval(p, mut m, b, env)? } else { x }
+        }
+        .Bin => {
+            let x = eval(p, mut m, a, env)?
+            let y = eval(p, mut m, b, env)?
+            binary_op(m, p.nodes[n].s, x, y, line)?
+        }
+        .Un => {
+            let op = p.nodes[n].s.clone()
+            if op == "delete" {
+                let at = place(p, mut m, a, env)?
+                if at.base is .Ref(r) {
+                    if m.heap[r].h == H.Obj {
+                        if key_of(m.heap[r].keys, at.key) is .Some(i) {
+                            drop_at(mut m, r, i)
+                        }
+                        return .Bool(true)
+                    }
+                }
+                fail unsupported(line, "`delete` is only supported on plain objects")
+            }
+            let x = eval(p, mut m, a, env)?
+            if op == "!" { return .Bool(!truthy(x)) }
+            if op == "void" { return .Undef }
+            if op == "typeof" {
+                return .Str(match x {
+                    .Undef => "undefined"
+                    .Bool(_) => "boolean"
+                    .Num(_) => "number"
+                    .Str(_) => "string"
+                    .Fn(_, _) => "function"
+                    _ => "object"
+                })
+            }
+            if x is .Ref(_) | .Fn(_, _) { fail unsupported(line, "`$op` on an object is not supported") }
+            .Num(if op == "-" { 0.0 - number(x) } else { number(x) })
+        }
+        .Upd => {
+            let at = place(p, mut m, a, env)?
+            let old = number(load(p, m, a, at, env)?)
+            let new = if p.nodes[n].s == "++" { old + 1.0 } else { old - 1.0 }
+            store(p, mut m, a, at, .Num(new), env)?
+            .Num(if p.nodes[n].n == 1 { new } else { old })
+        }
+        .Assign => {
+            let op = p.nodes[n].s.clone()
+            if p.nodes[a].k == K.Arr || p.nodes[a].k == K.Obj {
+                fail unsupported(line, "destructuring into existing variables is not supported")
+            }
+            let at = place(p, mut m, a, env)?
+            if op == "" {
+                let v = eval(p, mut m, b, env)?
+                store(p, mut m, a, at, v.clone(), env)?
+                return v
+            }
+            let old = load(p, m, a, at, env)?
+            if op == "&&" || op == "||" || op == "??" {
+                if !goes_on(op, old) { return old }
+                let v = eval(p, mut m, b, env)?
+                store(p, mut m, a, at, v.clone(), env)?
+                return v
+            }
+            let y = eval(p, mut m, b, env)?
+            let v = binary_op(m, op, old, y, line)?
+            store(p, mut m, a, at, v.clone(), env)?
+            v
+        }
+        _ => fail unsupported(line, "this expression is not supported")
+    }
+}
+
+/// Whether `x op y` evaluates `y`.
+priv fn goes_on(op: str, x: V) -> bool {
+    if op == "&&" { return truthy(x) }
+    if op == "||" { return !truthy(x) }
+    x is .Undef | .Null
+}
+
+priv fn drop_at(mut m: M, r: u64, i: u64) {
+    m.heap[r].vals = without(m.heap[r].vals, i)
+    if m.heap[r].h == H.Obj {
+        let keys: Vec<str> = []
+        for j in 0..m.heap[r].keys.len() {
+            if j != i { keys.push(m.heap[r].keys[j].clone()) }
+        }
+        m.heap[r].keys = move keys
+    }
+    if m.heap[r].h == H.Map { m.heap[r].ks = without(m.heap[r].ks, i) }
+}
+
+priv fn without(xs: Vec<V>, i: u64) -> Vec<V> {
+    let out: Vec<V> = []
+    for j in 0..xs.len() {
+        if j != i { out.push(xs[j].clone()) }
+    }
+    out
+}
+
+priv fn assign_all(mut m: M, o: V, v: V, line: u64) fails { Fault } {
+    if v is .Undef | .Null { return }
+    if v is .Ref(r) {
+        if m.heap[r].h == H.Obj {
+            for i in 0..m.heap[r].keys.len() {
+                let key = m.heap[r].keys[i].clone()
+                let x = m.heap[r].vals[i].clone()
+                set_member(mut m, o, key, move x, line)?
+            }
+            return
+        }
+    }
+    fail unsupported(line, "only a plain object can be spread into an object")
+}
+
+/// Evaluates a node's children, with `...x` spread out.
+priv fn eval_list(p: Prog, mut m: M, n: u64, env: u64) -> Vec<V> fails { Fault } {
+    let out: Vec<V> = []
+    for i in 0..p.nodes[n].kids.len() {
+        let q = p.nodes[n].kids[i]
+        if p.nodes[q].k == K.Spread {
+            let v = eval(p, mut m, p.nodes[q].a, env)?
+            for x in items(mut m, v, p.nodes[q].line)? { out.push(x.clone()) }
+        } else {
+            out.push(eval(p, mut m, q, env)?)
+        }
+    }
+    out
+}
+
+priv fn construct(p: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
+    let line = line_at(p, n)
+    let name = p.nodes[n].s.clone()
+    let argv = eval_list(p, mut m, n, env)?
+    if name == "Set" || name == "Map" {
+        let o = m.alloc(if name == "Set" { H.Set } else { H.Map }, [], [], [])
+        if argv.len() > 0 && !(argv[0] is .Undef | .Null) && o is .Ref(r) {
+            for x in items(mut m, argv[0], line)? {
+                if name == "Set" {
+                    if index_of(m.heap[r].vals, x).is_none() { m.heap[r].vals.push(x.clone()) }
+                } else {
+                    let k = member(m, x, "0", line)?
+                    let v = member(m, x, "1", line)?
+                    map_set(mut m, r, move k, move v)
+                }
+            }
+        }
+        return o
+    }
+    if name.ends_with("Error") {
+        let msg = if argv.len() > 0 { text(m, argv[0]) } else { "" }
+        return m.alloc(.Obj, ["name", "message"], [], [.Str(name), .Str(msg)])
+    }
+    fail unsupported(line, "`new $name` is not supported")
+}
+
+priv fn map_set(mut m: M, r: u64, move k: V, move v: V) {
+    if index_of(m.heap[r].ks, k) is .Some(i) {
+        m.heap[r].vals[i] = move v
+    } else {
+        m.heap[r].ks.push(move k)
+        m.heap[r].vals.push(move v)
+    }
+}
+
+/// Member access, indexing and calls. A `?.` on null or undefined raises kind 3, which ends the
+/// whole chain, as in JavaScript.
+priv fn chain(p: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
+    tick(mut m, p, n)?
+    let k = p.nodes[n].k
+    let line = p.nodes[n].line
+    let a = p.nodes[n].a
+    if k == K.Member || k == K.Index {
+        let v = chain(p, mut m, a, env)?
+        if p.nodes[n].n == 1 && v is .Undef | .Null { fail Fault { kind: 3, msg: "" } }
+        if k == K.Member { return member(m, v, p.nodes[n].s, line)? }
+        let i = eval(p, mut m, p.nodes[n].b, env)?
+        return member(m, v, text(m, i), line)?
+    }
+    if !(k == K.Call) { return eval(p, mut m, n, env)? }
+    let ak = p.nodes[a].k
+    if ak == K.Member {
+        let name = p.nodes[a].s.clone()
+        let q = p.nodes[a].a
+        if p.nodes[q].k == K.Id && m.find(env, p.nodes[q].s).is_none() {
+            let argv = eval_list(p, mut m, n, env)?
+            return builtin(mut m, "${p.nodes[q].s}.$name", argv, line)?
+        }
+        let recv = chain(p, mut m, q, env)?
+        if p.nodes[a].n == 1 && recv is .Undef | .Null { fail Fault { kind: 3, msg: "" } }
+        let field = V.Undef
+        let own = false
+        if recv is .Undef | .Null { member(m, recv, name, line)? }
+        if recv is .Ref(r) {
+            if m.heap[r].h == H.Obj {
+                own = true
+                field = member(m, recv, name, line)?
+            }
+        }
+        if own {
+            if p.nodes[n].n == 1 && field is .Undef | .Null { fail Fault { kind: 3, msg: "" } }
+            let argv = eval_list(p, mut m, n, env)?
+            return call(p, mut m, field, argv, name)?
+        }
+        let argv = eval_list(p, mut m, n, env)?
+        return method(p, mut m, recv, name, argv, line)?
+    }
+    if ak == K.Id && m.find(env, p.nodes[a].s).is_none() {
+        let argv = eval_list(p, mut m, n, env)?
+        return builtin(mut m, p.nodes[a].s, argv, line)?
+    }
+    let f = chain(p, mut m, a, env)?
+    if p.nodes[n].n == 1 && f is .Undef | .Null { fail Fault { kind: 3, msg: "" } }
+    let argv = eval_list(p, mut m, n, env)?
+    call(p, mut m, f, argv, if ak == K.Id { p.nodes[a].s.clone() } else { "value" })?
+}
+
+/// Calls a function value.
+fn call(p: Prog, mut m: M, f: V, argv: Vec<V>, name: str) -> V fails { Fault } {
+    if f is .Fn(n, up) {
+        if m.depth >= MAX_DEPTH { fail unsupported(line_at(p, n), "calls nest more than $MAX_DEPTH deep") }
+        let env = m.scope(up)
+        for i in 0..p.nodes[n].kids.len() {
+            let q = p.nodes[n].kids[i]
+            let v = if i < argv.len() { argv[i].clone() } else { V.Undef }
+            if p.nodes[q].n == 1 {
+                let rest: Vec<V> = []
+                for j in i..argv.len() { rest.push(argv[j].clone()) }
+                v = m.array(move rest)
+            }
+            if v is .Undef && p.nodes[q].b != 0 { v = eval(p, mut m, p.nodes[q].b, env)? }
+            bind_pat(p, mut m, p.nodes[q].a, move v, env, false)?
+        }
+        m.depth += 1
+        if p.nodes[n].n == 1 {
+            let v = eval(p, mut m, p.nodes[n].a, env) catch { e => {
+                m.depth -= 1
+                fail e
+            } }
+            m.depth -= 1
+            return v
+        }
+        let flow = exec(p, mut m, p.nodes[n].a, env) catch { e => {
+            m.depth -= 1
+            fail e
+        } }
+        m.depth -= 1
+        return if flow == Flow.Return { std.mem.replace(mut m.ret, .Undef) } else { V.Undef }
+    }
+    fail engine("TypeError: $name is not a function")
+}
+
+// Statements
+
+fn exec(p: Prog, mut m: M, n: u64, env: u64) -> Flow fails { Fault } {
+    if n == 0 { return .Next }
+    tick(mut m, p, n)?
+    let line = p.nodes[n].line
+    let a = p.nodes[n].a
+    let b = p.nodes[n].b
+    match p.nodes[n].k {
+        .Expr => {
+            eval(p, mut m, a, env)?
+            .Next
+        }
+        .Var => {
+            for i in 0..p.nodes[n].kids.len() {
+                let d = p.nodes[n].kids[i]
+                let v = if p.nodes[d].b == 0 { V.Undef } else { eval(p, mut m, p.nodes[d].b, env)? }
+                bind_pat(p, mut m, p.nodes[d].a, move v, env, p.nodes[n].s == "const")?
+            }
+            .Next
+        }
+        .Func => .Next
+        .Ret => {
+            m.ret = if a == 0 { V.Undef } else { eval(p, mut m, a, env)? }
+            .Return
+        }
+        .Block => run_list(p, mut m, p.nodes[n].kids, env)?
+        .If => {
+            let c = eval(p, mut m, a, env)?
+            exec(p, mut m, if truthy(c) { b } else { p.nodes[n].c }, env)?
+        }
+        .While => {
+            while true {
+                let c = eval(p, mut m, a, env)?
+                if !truthy(c) { break }
+                let f = exec(p, mut m, b, env)?
+                if f == Flow.Break { break }
+                if f == Flow.Return { return f }
+            }
+            .Next
+        }
+        .DoWhile => {
+            while true {
+                let f = exec(p, mut m, b, env)?
+                if f == Flow.Break { break }
+                if f == Flow.Return { return f }
+                let c = eval(p, mut m, a, env)?
+                if !truthy(c) { break }
+            }
+            .Next
+        }
+        .For => {
+            let inner = m.scope(env)
+            if a != 0 {
+                if p.nodes[a].k == K.Var { exec(p, mut m, a, inner)? } else { eval(p, mut m, a, inner)? }
+            }
+            while true {
+                if b != 0 {
+                    let c = eval(p, mut m, b, inner)?
+                    if !truthy(c) { break }
+                }
+                let f = exec(p, mut m, p.nodes[n].kids[0], inner)?
+                if f == Flow.Break { break }
+                if f == Flow.Return { return f }
+                // Each turn gets its own copy of the loop's variables.
+                let next = m.scope(env)
+                let old = m.scopes[inner].clone()
+                m.scopes[next] = move old
+                inner = next
+                if p.nodes[n].c != 0 { eval(p, mut m, p.nodes[n].c, inner)? }
+            }
+            .Next
+        }
+        .ForOf => {
+            let v = eval(p, mut m, b, env)?
+            let i: u64 = 0
+            // An array or set can grow while the loop runs, so it is read again on each turn.
+            while true {
+                let xs = items(mut m, v, line)?
+                if i >= xs.len() { break }
+                let before = xs.len()
+                let inner = m.scope(env)
+                bind_pat(p, mut m, a, xs[i].clone(), inner, false)?
+                let f = exec(p, mut m, p.nodes[n].c, inner)?
+                if f == Flow.Break { break }
+                if f == Flow.Return { return f }
+                if v is .Ref(r) {
+                    if !(m.heap[r].h == H.Arr) && m.heap[r].vals.len() < before {
+                        fail unsupported(line, "deleting from a Set or Map while looping over it is not supported: loop over a copy")
+                    }
+                }
+                i += 1
+            }
+            .Next
+        }
+        .Break => .Break
+        .Continue => .Continue
+        .Throw => {
+            let v = eval(p, mut m, a, env)?
+            let msg = text(m, v)
+            if v is .Ref(r) {
+                if key_of(m.heap[r].keys, "message") is .Some(i) { msg = text(m, m.heap[r].vals[i]) }
+            }
+            fail Fault { kind: 0, msg }
+        }
+        .Try => {
+            let out = attempt(p, mut m, n, env)
+            if p.nodes[n].kids.len() > 0 {
+                let held = m.ret.clone()
+                let f = exec(p, mut m, p.nodes[n].kids[0], env)?
+                if !(f == Flow.Next) { return f }
+                m.ret = move held
+            }
+            match out {
+                .Ok(f) => f
+                .Err(e) => fail Fault { kind: e.kind, msg: e.msg.clone() }
+            }
+        }
+        .Switch => {
+            let v = eval(p, mut m, a, env)?
+            let inner = m.scope(env)
+            let on = false
+            // Two passes: the cases in order, then `default` when none matched.
+            for pass in 0..2 {
+                for i in 0..p.nodes[n].kids.len() {
+                    let c = p.nodes[n].kids[i]
+                    if !on {
+                        if pass == 0 && p.nodes[c].a != 0 {
+                            let t = eval(p, mut m, p.nodes[c].a, inner)?
+                            on = same(v, t)
+                        }
+                        if pass == 1 && p.nodes[c].a == 0 { on = true }
+                    }
+                    if on {
+                        let f = run_list(p, mut m, p.nodes[c].kids, inner)?
+                        if f == Flow.Break { return .Next }
+                        if !(f == Flow.Next) { return f }
+                    }
+                }
+                if on { return .Next }
+            }
+            .Next
+        }
+        _ => fail unsupported(line, "this statement is not supported")
+    }
+}
+
+/// Runs a `try` block and its `catch`. Unsupported code is never caught.
+priv fn attempt(p: Prog, mut m: M, n: u64, env: u64) -> Result<Flow, Fault> {
+    let first = try exec(p, mut m, p.nodes[n].a, env)
+    if first is .Err(e) {
+        if e.kind == 2 || p.nodes[n].c == 0 { return .Err(Fault { kind: e.kind, msg: e.msg.clone() }) }
+        let inner = m.scope(env)
+        let name = "Error"
+        let msg = e.msg.clone()
+        if e.kind == 1 {
+            let cut = e.msg.find(": ") ?? 0
+            name = e.msg[0..cut].clone()
+            msg = e.msg[cut + 2..].clone()
+        }
+        if p.nodes[n].b != 0 {
+            let v = m.alloc(.Obj, ["name", "message"], [], [.Str(name), .Str(msg)])
+            let bound = try bind_pat(p, mut m, p.nodes[n].b, move v, inner, false)
+            if bound is .Err(x) { return .Err(Fault { kind: x.kind, msg: x.msg.clone() }) }
+        }
+        return try exec(p, mut m, p.nodes[n].c, inner)
+    }
+    first
+}
+
+/// A block: its function declarations exist before its first statement runs.
+fn run_list(p: Prog, mut m: M, list: Vec<u64>, env: u64) -> Flow fails { Fault } {
+    let inner = m.scope(env)
+    hoist(p, mut m, list, inner)
+    for s in list {
+        let f = exec(p, mut m, s, inner)?
+        if !(f == Flow.Next) { return f }
+    }
+    .Next
+}
+
+fn hoist(p: Prog, mut m: M, list: Vec<u64>, env: u64) {
+    for s in list {
+        if p.nodes[s].k == K.Func { m.define(env, p.nodes[s].s, .Fn(p.nodes[s].a, env), true) }
+    }
+}
