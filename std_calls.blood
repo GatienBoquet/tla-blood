@@ -1,0 +1,262 @@
+namespace tla_blood
+
+// Where Blood's own `std` can do the work, it does: the answer is then exact by construction.
+// Arguments that would trap in `std` are checked first, so that the trap is the model's, not ours.
+
+/// A failure of `std` that has no fields, such as `std.Overflow`.
+fn failing(mut m: M, name: str) -> Fault {
+    m.val = V { k: .Rec, s: name.clone() }
+    Fault { why: .Raised }
+}
+
+priv fn malformed(mut m: M, at: u64) -> Fault {
+    m.val = V { k: .Rec, s: "std.Malformed", kids: [int("u64", at)] }
+    Fault { why: .Raised }
+}
+
+fn flag_case(o: Ordering) -> V { case(match o { .Less => "Less", .Equal => "Equal", .Greater => "Greater" }, []) }
+
+fn strings(parts: Vec<str>) -> V {
+    let kids: Vec<V> = []
+    for x in parts { kids.push(string(x.clone())) }
+    list(move kids)
+}
+
+fn byte_list(b: Vec<u8>) -> V {
+    let kids: Vec<V> = []
+    for x in b { kids.push(int("u8", x.to_u64())) }
+    list(move kids)
+}
+
+/// Whether `v` can be passed as `[u8]`. A `str` can: Blood lends its bytes.
+fn is_bytes(v: V) -> bool {
+    if v.k == VK.Str { return true }
+    if v.k != VK.Vec { return false }
+    for x in v.kids { if x.k != VK.Int || x.n > 255 { return false } }
+    true
+}
+
+fn bytes_of(v: V, line: u64) -> Vec<u8> fails { Fault } {
+    if v.k == VK.Str { return std.bytes.of_str(v.s) }
+    if !is_bytes(v) { fail unsupported(line, "a value that isn't bytes here") }
+    let out: Vec<u8> = []
+    for x in v.kids { out.push(x.n.to_u8()) }
+    out
+}
+
+fn text_of(mut m: M, b: Vec<u8>) -> V fails { Fault } {
+    let got: Result<str, std.Malformed> = try std.bytes.to_str(b)
+    match got {
+        .Ok(s) => string(s.clone())
+        .Err(e) => fail malformed(mut m, e.at)
+    }
+}
+
+/// Whether `order` agrees with `std.Ord` on `v`. It doesn't know the order of structs and enums.
+fn ordered(v: V) -> bool {
+    if v.k == VK.Int || v.k == VK.Str || v.k == VK.Bool { return true }
+    if v.k != VK.Tup && v.k != VK.Vec { return false }
+    for x in v.kids { if !ordered(x) { return false } }
+    true
+}
+
+// Words in bytes
+
+@derive(Copy)
+struct Word {
+    size: u64
+    big: bool
+    neg: bool
+}
+
+/// Reads a name such as `load_u16_be`, where `start` is `load_`.
+fn word_name(f: str, start: str) -> Option<Word> {
+    if !f.starts_with(start) || !(f.ends_with("_le") || f.ends_with("_be")) || f.len() != start.len() + 6 { return .None }
+    let kind = f[start.len()..start.len() + 3].clone()
+    let neg = kind.starts_with("i")
+    if !neg && !kind.starts_with("u") { return .None }
+    let size: u64 = if kind.ends_with("16") { 2 } else if kind.ends_with("24") { 3 } else if kind.ends_with("32") { 4 } else if kind.ends_with("64") { 8 } else { 0 }
+    if size == 0 { return .None }
+    .Some(Word { size, big: f.ends_with("_be"), neg })
+}
+
+/// The bytes that `push_u32_be` and the like write.
+fn word_bytes(w: Word, n: u64) -> Vec<V> {
+    let out: Vec<V> = []
+    for k in 0..w.size { out.push(int("u8", (n >> (8 * k)) & 255)) }
+    if w.big { out.reverse() }
+    out
+}
+
+priv fn load(w: Word, b: V, at: u64, line: u64) -> V fails { Fault } {
+    let len = b.kids.len()
+    if at > len || len - at < w.size { fail trap(line, "bounds_check: ${w.size} bytes at $at of $len") }
+    let n: u64 = 0
+    for k in 0..w.size {
+        let i = if w.big { k } else { w.size - 1 - k }
+        n = (n << 8) | b.kids[at + i].n
+    }
+    let bits = if w.size == 3 { 32 } else { 8 * w.size }
+    if w.neg && w.size == 3 && n >> 23 == 1 { n = n | (std.u64.MAX << 24) }
+    let t = if w.neg { "i$bits" } else { "u$bits" }
+    int(t, wrap(t, n))
+}
+
+/// A function of `std.bytes`, called as `std.bytes.f(b, ..)` or as `b.f(..)`.
+fn bytes_call(mut m: M, f: str, args: Vec<V>, line: u64) -> Option<V> fails { Fault } {
+    let n = args.len()
+    if n == 0 { return .None }
+    if f == "is_space" && n == 1 && args[0].k == VK.Int { return .Some(boolean(std.bytes.is_space(args[0].n.to_u8()))) }
+    if !is_bytes(args[0]) { return .None }
+    if word_name(f, "load_") is .Some(w) && n == 2 {
+        let b = if args[0].k == VK.Str { byte_list(bytes_of(args[0], line)?) } else { args[0].clone() }
+        return .Some(load(w, b, args[1].n, line)?)
+    }
+    if n == 1 {
+        if f == "of_str" && args[0].k == VK.Str { return .Some(byte_list(bytes_of(args[0], line)?)) }
+        if f == "to_str" { return .Some(text_of(mut m, bytes_of(args[0], line)?)?) }
+        if f == "to_str_ascii" {
+            let b = bytes_of(args[0], line)?
+            for i in 0..b.len() { if b[i] > 127 { fail malformed(mut m, i) } }
+            return .Some(text_of(mut m, b)?)
+        }
+        if f == "validate_utf8" {
+            text_of(mut m, bytes_of(args[0], line)?)?
+            return .Some(unit())
+        }
+        if f == "is_valid_utf8" { return .Some(boolean(std.bytes.is_valid_utf8(bytes_of(args[0], line)?))) }
+        if f == "is_ascii" { return .Some(boolean(std.bytes.is_ascii(bytes_of(args[0], line)?))) }
+        if f == "trim_ascii" || f == "trim_ascii_start" || f == "trim_ascii_end" {
+            let b = bytes_of(args[0], line)?
+            let from: u64 = 0
+            let to = b.len()
+            while f != "trim_ascii_end" && from < to && std.bytes.is_space(b[from]) { from += 1 }
+            while f != "trim_ascii_start" && to > from && std.bytes.is_space(b[to - 1]) { to -= 1 }
+            return .Some(byte_list(b.slice(from, to)))
+        }
+    }
+    if n == 2 && args[1].k == VK.Int {
+        let b = bytes_of(args[0], line)?
+        let c = args[1].n.to_u8()
+        if f == "count_byte" { return .Some(int("u64", std.bytes.count_byte(b, c))) }
+        if f == "find_byte_opt" { return .Some(maybe(std.bytes.find_byte_opt(b, c))) }
+        if f == "rfind_byte" { return .Some(maybe(std.bytes.rfind_byte(b, c))) }
+    }
+    if n == 2 && is_bytes(args[1]) {
+        let a = bytes_of(args[0], line)?
+        let b = bytes_of(args[1], line)?
+        if f == "eq" { return .Some(boolean(std.bytes.eq(a, b))) }
+        if f == "cmp" { return .Some(flag_case(std.bytes.cmp(a, b))) }
+        if f == "starts_with" { return .Some(boolean(std.bytes.starts_with(a, b))) }
+        if f == "ends_with" { return .Some(boolean(std.bytes.ends_with(a, b))) }
+        if f == "rfind" { return .Some(maybe(std.bytes.rfind(a, b))) }
+    }
+    if n == 4 && (f == "find_byte" || f == "find" || f == "eq_ignore_ascii_case") && args[1].k == VK.Int && args[2].k == VK.Int {
+        let b = bytes_of(args[0], line)?
+        let from = args[1].n
+        let to = args[2].n
+        if from > to || to > b.len() { fail trap(line, "requires_violation: $from..$to of ${b.len()} bytes") }
+        if f == "find_byte" && args[3].k == VK.Int { return .Some(int("u64", std.bytes.find_byte(b, from, to, args[3].n.to_u8()))) }
+        if f == "find" && is_bytes(args[3]) { return .Some(int("u64", std.bytes.find(b, from, to, bytes_of(args[3], line)?))) }
+        if f == "eq_ignore_ascii_case" && args[3].k == VK.Str { return .Some(boolean(std.bytes.eq_ignore_ascii_case(b, from, to, args[3].s))) }
+    }
+    .None
+}
+
+fn maybe(o: Option<u64>) -> V { if o is .Some(n) { case("Some", [int("u64", n)]) } else { case("None", []) } }
+
+/// `std.num.parse_u64` and the narrower ones, which fail `Overflow` past their own type.
+priv fn parse_int(mut m: M, t: str, s: str) -> V fails { Fault } {
+    let n: u64 = 0
+    try {
+        n = if signed(t) { std.num.parse_i64(s)?.to_u64() } else { std.num.parse_u64(s)? }
+    } catch {
+        std.Malformed { at } => fail malformed(mut m, at)
+        std.Overflow {} => fail failing(mut m, "std.Overflow")
+    }
+    if !fits(t, n) { fail failing(mut m, "std.Overflow") }
+    int(t, n)
+}
+
+fn num_call(mut m: M, f: str, args: Vec<V>, line: u64) -> Option<V> fails { Fault } {
+    if args.len() == 1 && args[0].k == VK.Str && f.starts_with("parse_") {
+        let t = f[6..].clone()
+        if is_int(t) { return .Some(parse_int(mut m, t, args[0].s)?) }
+        if f == "parse_bool" {
+            if args[0].s != "true" && args[0].s != "false" { fail malformed(mut m, 0) }
+            return .Some(boolean(args[0].s == "true"))
+        }
+    }
+    let two = (f == "min" || f == "max") && args.len() == 2
+    if !two && !(f == "clamp" && args.len() == 3) { return .None }
+    // A bare literal takes the type of the other arguments.
+    let t = ""
+    for x in args {
+        if !ordered(x) { fail unsupported(line, "`std.num.$f` on a value that isn't a number, text or a tuple of them") }
+        if x.k == VK.Int && x.s != "" { t = x.s.clone() }
+    }
+    let vals = args.clone()
+    for x in mut vals { if x.k == VK.Int { x.s = t.clone() } }
+    if two {
+        let o = order(vals[1], vals[0])
+        let second = if f == "min" { o < 0 } else { o > 0 }
+        return .Some(if second { vals[1].clone() } else { vals[0].clone() })
+    }
+    if order(vals[1], vals[2]) > 0 { fail trap(line, "requires_violation: `clamp` needs its low bound first") }
+    .Some(if order(vals[0], vals[1]) < 0 { vals[1].clone() } else if order(vals[0], vals[2]) > 0 { vals[2].clone() } else { vals[0].clone() })
+}
+
+/// Functions of `std.text` whose first argument isn't a `str`.
+fn text_call(mut m: M, f: str, args: Vec<V>, line: u64) -> Option<V> fails { Fault } {
+    if args.len() != 1 { return .None }
+    if args[0].k == VK.Vec || args[0].k == VK.Str {
+        if f == "from_utf8" || f == "from_utf8_slice" { return .Some(text_of(mut m, bytes_of(args[0], line)?)?) }
+        if f == "from_utf8_lossy" { return .Some(string(std.text.from_utf8_lossy(bytes_of(args[0], line)?))) }
+        if f == "into_bytes" { return .Some(byte_list(bytes_of(args[0], line)?)) }
+    }
+    if args[0].k == VK.Int {
+        let c = args[0].n.to_u8()
+        if f == "ascii_lower" { return .Some(int("u8", std.text.ascii_lower(c).to_u64())) }
+        if f == "ascii_upper" { return .Some(int("u8", std.text.ascii_upper(c).to_u64())) }
+        if f == "is_ascii_space" { return .Some(boolean(std.text.is_ascii_space(c))) }
+        if f == "is_ascii_digit" { return .Some(boolean(std.text.is_ascii_digit(c))) }
+        if f == "is_ascii_upper" { return .Some(boolean(std.text.is_ascii_upper(c))) }
+        if f == "is_ascii_lower" { return .Some(boolean(std.text.is_ascii_lower(c))) }
+        if f == "is_ascii_alpha" { return .Some(boolean(std.text.is_ascii_alpha(c))) }
+        if f == "is_ascii_alnum" { return .Some(boolean(std.text.is_ascii_alnum(c))) }
+        if f == "is_ascii_hexdigit" { return .Some(boolean(std.text.is_ascii_hexdigit(c))) }
+    }
+    .None
+}
+
+// Integers
+
+/// Methods that read the bits of an integer. They need its type, because the width decides.
+fn bits_call(me: V, f: str, args: Vec<V>, line: u64) -> Option<V> fails { Fault } {
+    let t = me.s.clone()
+    if t == "" { return .None }
+    let w = width(t)
+    let mask = std.u64.MAX >> (64 - w)
+    let low = me.n & mask
+    if args.len() == 1 && (f == "rotate_left" || f == "rotate_right") {
+        let k = args[0].n & (w - 1)
+        if k == 0 { return .Some(me.clone()) }
+        let left = if f == "rotate_left" { k } else { w - k }
+        return .Some(int(t, wrap(t, (low << left) | (low >> (w - left)))))
+    }
+    if args.len() != 0 { return .None }
+    if f == "reverse_bits" { return .Some(int(t, wrap(t, low.reverse_bits() >> (64 - w)))) }
+    if signed(t) {
+        let neg = me.n.to_i64() < 0
+        if f == "abs" { return .Some(if neg { arith("-", int(t, 0), me, line)? } else { me.clone() }) }
+        if f == "unsigned_abs" && w >= 32 { return .Some(int("u$w", if neg { std.u64.wrapping_sub(0, me.n) } else { me.n })) }
+        if f == "cast_unsigned" && w >= 32 { return .Some(int("u$w", low)) }
+        return .None
+    }
+    if f == "cast_signed" && w >= 32 { return .Some(int("i$w", wrap("i$w", low))) }
+    if f == "popcount" { return .Some(int(t, low.popcount())) }
+    if f == "leading_zeros" { return .Some(int(t, low.leading_zeros() - (64 - w))) }
+    if f == "trailing_zeros" { return .Some(int(t, if low == 0 { w } else { low.trailing_zeros() })) }
+    if f == "swap_bytes" { return .Some(int(t, low.swap_bytes() >> (64 - w))) }
+    .None
+}
