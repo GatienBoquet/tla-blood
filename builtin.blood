@@ -35,7 +35,7 @@ fn static_call(g: Prog, mut m: M, name: str, args: Vec<V>, home: Option<Place>, 
         let old = args[0].clone()
         let new = if args.len() > 1 { args[1].clone() } else if old.k == VK.Case { none() } else { V { k: old.k, s: if old.k == VK.Int || old.k == VK.Map { old.s.clone() } else { "" } } }
         if old.k == VK.Rec && args.len() < 2 { fail unsupported(line, "`std.mem.take` of a struct is not supported") }
-        write_home(g, mut m, p, move new)
+        write_home(g, mut m, p, move new)?
         return .Some(old)
     }
     if part == "text" && f == "join" && args.len() == 2 {
@@ -55,7 +55,7 @@ fn static_call(g: Prog, mut m: M, name: str, args: Vec<V>, home: Option<Place>, 
             let me = args[0].clone()
             if me.k == VK.Int && me.s == "" && is_int(t) { me.s = t.clone() }
             let out = method(g, mut m, mut me, f, rest, line)?
-            if home is .Some(p) { if !same(me, args[0]) { write_home(g, mut m, p, move me) } }
+            if home is .Some(p) { if !same(me, args[0]) { write_home(g, mut m, p, move me)? } }
             return .Some(out)
         }
     }

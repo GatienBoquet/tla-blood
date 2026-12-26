@@ -88,3 +88,13 @@ test "states that differ only in the order of a set are both explored" {
     let src = "namespace t\npub struct S { a: Set<u64>, n: u64 = 0 }\ntype I = u64 where self < 2\npub fn init() -> S { S { a: Set.new() } }\npub fn add(mut s: S, i: I) { s.a.insert(i) }\npub fn see(mut s: S) { if s.a.len() == 2 { s.n = s.a.items()[0] } }\npub fn ok(s: S) -> bool { s.n != 1 }"
     assert check([("t.blood", src)], Config {}).status == 12
 }
+
+test "integers without a type follow the type they meet" {
+    for body in ["let x: u64 = 0 - 1", "s.n = 1 - 2", "let x: u8 = (200 + 100) - 100", "let x: Vec<u64> = [0 - 1]"] {
+        assert status("pub fn go(mut s: S) { $body\n s.n = 1 }") == 1
+    }
+    for body in ["let x: u8 = 200 + 100", "let x: u8 = 200\n x = 200 + 100", "let x: u8 = 1\n assert x < 200 + 100", "let x: u32 = 1024 * 1024 * 1024 * 4"] {
+        assert status("pub fn go(mut s: S) { $body\n s.n = 1 }") == 12
+    }
+    assert status("pub fn go(mut s: S) { let x: u64 = (1 << 20) - 1\n s.n = x }") == 0
+}

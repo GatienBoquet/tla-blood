@@ -116,14 +116,15 @@ priv fn why_missing(g: Prog, ns: str, name: str, line: u64) -> Fault {
 // Types
 
 /// Gives `v` the type at `t`, so that integers know their width.
-pub fn typed(g: Prog, move v: V, t: u64) -> V {
+pub fn typed(g: Prog, move v: V, t: u64) -> V fails { Fault } {
     if t == 0 { return v }
     let name = g.nodes[t].s.clone()
     if v.k == VK.Int {
         if is_int(name) {
+            if v.s == "" { settle(name, v, g.nodes[t].line)? }
             v.s = name
         } else if resolve(g, g.nodes[t].ns, name) is .Some(d) {
-            if g.nodes[d].k == K.Refined { return typed(g, move v, g.nodes[d].c) }
+            if g.nodes[d].k == K.Refined { return typed(g, move v, g.nodes[d].c)? }
         }
         return v
     }
@@ -134,7 +135,7 @@ pub fn typed(g: Prog, move v: V, t: u64) -> V {
     }
     if v.k == VK.Tup {
         for i in 0..v.kids.len() {
-            if i < kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), kids[i]) }
+            if i < kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), kids[i])? }
         }
         return v
     }
@@ -146,13 +147,13 @@ pub fn typed(g: Prog, move v: V, t: u64) -> V {
     let elem: u64 = if last_of(name) == "Bytes" { 0 } else if kids.len() > 0 { kids[kids.len() - 1] } else { 0 }
     if v.k == VK.Vec || v.k == VK.Set || v.k == VK.Map {
         if elem == 0 || !needs_type(v.kids) && !needs_type(v.ks) { return v }
-        for i in 0..v.kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), elem) }
-        for i in 0..v.ks.len() { v.ks[i] = typed(g, v.ks[i].clone(), kids[0]) }
+        for i in 0..v.kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), elem)? }
+        for i in 0..v.ks.len() { v.ks[i] = typed(g, v.ks[i].clone(), kids[0])? }
         return v
     }
     if v.k == VK.Case && v.kids.len() > 0 {
         if name == "Option" || (name == "Result" && v.s == "Ok") {
-            if kids.len() > 0 { v.kids[0] = typed(g, v.kids[0].clone(), kids[0]) }
+            if kids.len() > 0 { v.kids[0] = typed(g, v.kids[0].clone(), kids[0])? }
             return v
         }
         if resolve(g, g.nodes[t].ns, name) is .Some(d) {
@@ -160,7 +161,7 @@ pub fn typed(g: Prog, move v: V, t: u64) -> V {
                 for c in g.nodes[d].kids {
                     if g.nodes[c].s != v.s { continue }
                     for i in 0..v.kids.len() {
-                        if i < g.nodes[c].kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), g.nodes[g.nodes[c].kids[i]].c) }
+                        if i < g.nodes[c].kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), g.nodes[g.nodes[c].kids[i]].c)? }
                     }
                 }
             }
@@ -249,17 +250,44 @@ priv fn type_at(g: Prog, m: M, p: Place) -> u64 {
     if last.i < g.nodes[d].kids.len() { g.nodes[g.nodes[d].kids[last.i]].c } else { 0 }
 }
 
-priv fn write_at(g: Prog, mut m: M, p: Place, move v: V) {
+priv fn write_at(g: Prog, mut m: M, p: Place, move v: V) fails { Fault } {
     let t = type_at(g, m, p)
-    step_set(mut m.scopes[p.scope].vals[p.at], p.steps, 0, typed(g, move v, t))
+    if t == 0 && v.k == VK.Int && v.s == "" {
+        let old = peek_at(m, p)
+        if old.k == VK.Int && old.s != "" {
+            settle(old.s, v, 0)?
+            v.s = old.s.clone()
+        }
+    }
+    step_set(mut m.scopes[p.scope].vals[p.at], p.steps, 0, typed(g, move v, t)?)
 }
 
 // Arithmetic
+
+/// Stops when the untyped `v` can't have the type `t` it meets. Blood computes it as a `t` and traps.
+priv fn settle(t: str, v: V, line: u64) fails { Fault } {
+    if fits(t, v.n) { return }
+    if v.n.to_i64() < 0 { fail Fault { why: .Unsupported, msg: "an integer without a type, ${num(v, "")}, used as a $t. Give it a type where it is written" } }
+    let at = if line == 0 { "" } else { " (type on line $line)" }
+    fail Fault { why: .Trap, msg: "integer_overflow: ${num(v, "")} does not fit in $t$at" }
+}
+
+/// Checks an operation on two integers without a type, whose type only shows later.
+/// `minus` tells that a side is written with a minus, so the type is signed.
+/// `inner` tells that the left side was computed too.
+priv fn late(op: str, a: V, r: V, minus: bool, inner: bool, line: u64) fails { Fault } {
+    if r.k != VK.Int || r.s != "" { return }
+    let what = "`$op` on integers without a type. Compute it from variables that have a type"
+    if r.n.to_i64() < 0 && op != "<<" && !minus { fail unsupported(line, what) }
+    if !inner { return }
+    for t in ["i8", "u8", "i16", "u16", "i32", "u32"] { if fits(t, r.n) && !fits(t, a.n) { fail unsupported(line, what) } }
+}
 
 fn arith(op: str, a: V, b: V, line: u64) -> V fails { Fault } {
     let shift = op == "<<" || op == ">>"
     let t = if a.s != "" || shift { a.s.clone() } else { b.s.clone() }
     if !shift && a.s != "" && b.s != "" && a.s != b.s { fail unsupported(line, "`$op` between ${a.s} and ${b.s}") }
+    if !shift && a.s != b.s { settle(t, if a.s == "" { a } else { b }, line)? }
     let x = a.n
     let y = b.n
     let r: u64 = 0
@@ -323,6 +351,7 @@ priv fn binop(g: Prog, op: str, a: V, b: V, line: u64) -> V fails { Fault } {
     if op == "==" || op == "!=" {
         if a.k != b.k { fail unsupported(line, "comparing ${show(g, a)} with ${show(g, b)}") }
         no_custom(g, a, line)?
+        if a.k == VK.Int && a.s != b.s { settle(if a.s == "" { b.s } else { a.s }, if a.s == "" { a } else { b }, line)? }
         return boolean(equal(a, b) == (op == "=="))
     }
     if op == "++" {
@@ -333,6 +362,7 @@ priv fn binop(g: Prog, op: str, a: V, b: V, line: u64) -> V fails { Fault } {
     if op == "<" || op == "<=" || op == ">" || op == ">=" {
         if a.k != b.k || a.k == VK.Case || a.k == VK.Rec { fail unsupported(line, "`$op` on ${show(g, a)}") }
         no_custom(g, a, line)?
+        if a.k == VK.Int && a.s != b.s { settle(if a.s == "" { b.s } else { a.s }, if a.s == "" { a } else { b }, line)? }
         let o = order(a, b)
         return boolean(if op == "<" { o < 0 } else if op == "<=" { o <= 0 } else if op == ">" { o > 0 } else { o >= 0 })
     }
@@ -448,7 +478,7 @@ fn constant(g: Prog, mut m: M, d: u64) -> V fails { Fault } {
     let v = eval(g, mut m, g.nodes[d].a, env)?
     m.shut(env)
     m.ns = move was
-    typed(g, move v, g.nodes[d].c)
+    typed(g, move v, g.nodes[d].c)?
 }
 
 /// Builds a struct. Fields left out take `rest`'s value or their default.
@@ -476,7 +506,7 @@ priv fn build(g: Prog, mut m: M, d: u64, n: u64, env: u64) -> V fails { Fault } 
             m.ns = move was
         }
         let .Some(x) = v else { fail unsupported(line, "the field `${g.nodes[f].s}` has no value") }
-        kids.push(typed(g, x, g.nodes[f].c))
+        kids.push(typed(g, x, g.nodes[f].c)?)
     }
     if g.nodes[d].k == K.Case { return case(g.nodes[d].s, move kids) }
     V { k: .Rec, s: g.nodes[d].s.clone(), kids: move kids }
@@ -523,7 +553,7 @@ pub fn invoke(g: Prog, mut m: M, d: u64, args: Vec<V>, up: u64, mut outs: Vec<V>
     if g.nodes[d].k == K.Fn { m.ns = g.nodes[d].ns.clone() }
     let env = m.open(up)
     for i in 0..kids.len() {
-        if i < args.len() { m.define(env, g.nodes[kids[i]].s, typed(g, args[i].clone(), g.nodes[kids[i]].c)) }
+        if i < args.len() { m.define(env, g.nodes[kids[i]].s, typed(g, args[i].clone(), g.nodes[kids[i]].c)?) }
     }
     m.depth += 1
     let got: Result<V, Fault> = try run_body(g, mut m, d, env)
@@ -541,7 +571,7 @@ pub fn invoke(g: Prog, mut m: M, d: u64, args: Vec<V>, up: u64, mut outs: Vec<V>
             std.mem.replace(mut m.val, unit())
         }
     }
-    typed(g, move v, if g.nodes[d].k == K.Fn { g.nodes[d].c } else { 0 })
+    typed(g, move v, if g.nodes[d].k == K.Fn { g.nodes[d].c } else { 0 })?
 }
 
 priv fn run_body(g: Prog, mut m: M, d: u64, env: u64) -> V fails { Fault } {
@@ -568,7 +598,7 @@ priv fn call_def(g: Prog, mut m: M, d: u64, first: Option<(V, Option<Place>)>, l
     let got: Result<V, Fault> = try invoke(g, mut m, node, args, up, mut outs)
     let kids = g.nodes[d].kids.clone()
     for b in backs {
-        if b.from < kids.len() && b.from < outs.len() && g.nodes[kids[b.from]].n == 1 { write_at(g, mut m, b.to, outs[b.from].clone()) }
+        if b.from < kids.len() && b.from < outs.len() && g.nodes[kids[b.from]].n == 1 { write_at(g, mut m, b.to, outs[b.from].clone())? }
     }
     match got {
         .Ok(v) => v.clone()
@@ -713,7 +743,9 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
             }
             let x = eval(g, mut m, a, env)?
             let y = eval(g, mut m, b, env)?
-            binop(g, op, x, y, line)?
+            let r = binop(g, op, x, y, line)?
+            late(op, x, r, g.nodes[a].k == K.Un || g.nodes[b].k == K.Un, g.nodes[a].k == K.Bin, line)?
+            r
         }
         .Is => {
             let v = eval(g, mut m, a, env)?
@@ -764,7 +796,7 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
             if c != 0 && g.nodes[c].s == "Option" && v.k == VK.Case {
                 if v.s == "Ok" { v = case("Some", [v.kids[0].clone()]) } else if v.s == "Err" { v = case("None", []) }
             }
-            if !matches(g, mut m, a, typed(g, move v, c), env)? {
+            if !matches(g, mut m, a, typed(g, move v, c)?, env)? {
                 if g.nodes[n].kids.len() == 0 { fail unsupported(line, "this `let` doesn't match") }
                 eval(g, mut m, g.nodes[n].kids[0], env)?
             }
@@ -775,7 +807,7 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
             if g.nodes[a].k == K.Id && g.nodes[a].s == "_" { return unit() }
             let .Some(p) = place(g, mut m, a, env)? else { fail unsupported(line, "this assignment is not supported") }
             if g.nodes[n].s != "" { v = binop(g, g.nodes[n].s, peek_at(m, p), v, line)? }
-            write_at(g, mut m, p, move v)
+            write_at(g, mut m, p, move v)?
             unit()
         }
         .If => {
@@ -801,7 +833,7 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
         .Loop => {
             let vars = g.nodes[n].kids.clone()
             let vals: Vec<V> = []
-            for q in vars { vals.push(typed(g, eval(g, mut m, g.nodes[q].a, env)?, g.nodes[q].c)) }
+            for q in vars { vals.push(typed(g, eval(g, mut m, g.nodes[q].a, env)?, g.nodes[q].c)?) }
             while true {
                 let inner = m.open(env)
                 for i in 0..vars.len() { m.define(inner, g.nodes[vars[i]].s, vals[i].clone()) }
@@ -809,7 +841,7 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
                 if !turn(g, mut m, a, inner)? { break }
                 if vars.len() > 0 {
                     if m.val.k != VK.Tup { fail unsupported(line, "this loop goes on without its next state") }
-                    for i in 0..vars.len() { vals[i] = typed(g, m.val.kids[i].clone(), g.nodes[vars[i]].c) }
+                    for i in 0..vars.len() { vals[i] = typed(g, m.val.kids[i].clone(), g.nodes[vars[i]].c)? }
                 }
                 m.shut(inner)
             }
@@ -943,7 +975,7 @@ priv fn for_loop(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
                     let q = p.clone()
                     q.steps.push(Step { i })
                     let x = m.scopes[inner].vals[0].clone()
-                    write_at(g, mut m, q, move x)
+                    write_at(g, mut m, q, move x)?
                 }
             }
             m.shut(inner)
@@ -1059,7 +1091,7 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
             if g.nodes[d].k == K.Refined {
                 let v = eval(g, mut m, kids[0], env)?
                 if !refined(g, mut m, d, v)? { fail trap(line, "refinement: ${show(g, v)} is not a `$name`") }
-                return typed(g, move v, g.nodes[d].c)
+                return typed(g, move v, g.nodes[d].c)?
             }
         }
         // `Type.f(x)` or `std.x.f(x)`.
@@ -1086,7 +1118,7 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
         let me = recv.clone()
         let out = method(g, mut m, mut me, f, args, line)?
         if at is .Some(p) {
-            if !same(me, recv) { write_at(g, mut m, p, move me) }
+            if !same(me, recv) { write_at(g, mut m, p, move me)? }
         }
         return out
     }
@@ -1150,14 +1182,14 @@ pub fn refined(g: Prog, mut m: M, d: u64, v: V) -> bool fails { Fault } {
     // The rule's names belong to the namespace of the type.
     let was = std.mem.replace(mut m.ns, g.nodes[d].ns.clone())
     let env = m.open(NO_SCOPE)
-    m.define(env, "self", typed(g, v.clone(), c))
+    m.define(env, "self", typed(g, v.clone(), c)?)
     let ok = truth(g, mut m, g.nodes[d].a, env)?
     m.shut(env)
     m.ns = move was
     ok
 }
 
-fn write_home(g: Prog, mut m: M, p: Place, move v: V) { write_at(g, mut m, p, move v) }
+fn write_home(g: Prog, mut m: M, p: Place, move v: V) fails { Fault } { write_at(g, mut m, p, move v)? }
 
 /// The value of an expression that uses no variable, inside `ns`.
 pub fn fixed(g: Prog, n: u64, ns: str) -> V fails { Fault } {
