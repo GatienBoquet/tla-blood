@@ -15,7 +15,6 @@ namespace app
 // tla-any std.perf.now_ns = 0 | 99
 // tla-any resident = 0
 // tla-any js.PAGE_LIMIT = 4000
-// tla-any std.os.target = .Linux
 // tla-any Output.decode = ()
 // tla-any std.sys.Poll.register = ()
 // tla-any std.sys.Poll.modify = ()

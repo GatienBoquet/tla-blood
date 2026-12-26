@@ -70,7 +70,8 @@ A pass is only as good as these answers, so the report points out the risky ones
 
 - a name with one answer that was called with different arguments. Its result can't depend on them, so list more answers or add the real code. Only simple arguments are compared, not those that call your functions;
 - a name that was never called, such as a typo;
-- a name that replaces code in the files given.
+- a name that replaces code in the files given;
+- an argument that TLA-blood can't run. The answer is used anyway, but a trap inside that argument would be missed.
 
 `WARNING  nothing was explored` after a pass means that no action changed any state.
 
@@ -87,7 +88,7 @@ Exit status: 0 pass, 1 could not finish, 11 deadlock, 12 a rule broke or the cod
 
 ## Limits
 
-This is version 0.2, and Blood itself is pre-alpha.
+This is version 0.3, and Blood itself is pre-alpha.
 
 - It interprets the source itself and doesn't use the Blood compiler. It doesn't check types or ownership: run `blood check` first.
 - Not supported: floats, block strings, traits and `impl`, services and layers, tasks, `ensures`, named arguments and most of `std`. `provide` runs only its body.

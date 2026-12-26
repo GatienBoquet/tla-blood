@@ -1,7 +1,7 @@
 namespace tla_blood
 
 const HELP: str = """
-    TLA-blood 0.2.0: a model checker for Blood, written in Blood
+    TLA-blood 0.3.0: a model checker for Blood, written in Blood
 
     usage: tla-blood [options] [CODE.blood...] MODEL.blood
 
