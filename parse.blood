@@ -980,7 +980,7 @@ priv fn primary(mut p: Parser) -> u64 fails { Fault } {
         return block(mut p)?
     }
     for w in "scope fork race all recur region else in as".split(" ") {
-        if s == w { fail unsupported(line, "`$s` is not supported") }
+        if s == w && !at(p, "(") { fail unsupported(line, "`$s` is not supported") }
     }
     let e = add(mut p, Node { k: .Id, line, s, ns: p.ns.clone() })
     try_type_args(mut p, e)

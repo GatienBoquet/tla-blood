@@ -78,6 +78,7 @@ Exit status: 0 pass, 1 could not finish, 11 deadlock, 12 a rule broke or the cod
 This is version 0.2, and Blood itself is pre-alpha.
 
 - It interprets the source itself and doesn't use the Blood compiler. It doesn't check types or ownership: run `blood check` first.
+- `conformance/` holds facts about the language and calls that must trap. `blood test` runs each one in real Blood and in the interpreter.
 - Not supported: floats, block strings, traits and `impl`, services and layers, tasks, `ensures`, named arguments and most of `std`. `provide` runs only its body.
 - Code it can't run stops the search with status 1. It never counts as a pass. Definitions that can't be read matter only when something uses them.
 - It checks safety only, not "this happens eventually". It doesn't generate TLA+ or prove anything.

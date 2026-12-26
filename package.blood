@@ -2,4 +2,5 @@ Package {
     name: "tla_blood"
     version: "0.2.0"
     entry: "tla_blood.main"
+    ffi: Ffi {}
 }

@@ -1,0 +1,1709 @@
+/// Facts about the Blood language. The tests in `facts_tests.blood` prove each one with the real compiler,
+/// and `tla-blood conformance/facts.blood` checks the same ones with the interpreter.
+namespace conformance
+
+pub struct State { n: u64 = 0 }
+
+pub fn init() -> State { State {} }
+
+// Failures, `?`, `??`, `try` and ordering
+
+struct Bad {}
+
+struct Two { n: u64 }
+
+@derive(Copy, Eq, Ord)
+enum E { A, B { x: u64 }, C { y: i64 } }
+
+fn f(n: u64) -> u64 fails { Bad } { if n == 0 { fail Bad {} } else { n } }
+
+fn g(n: u64) -> Option<u64> fails { Bad } { if n == 0 { fail Bad {} } else if n == 1 { .None } else { .Some(n) } }
+
+fn tryopt(n: u64) -> Option<u64> { try f(n) }
+
+fn tryoptr(n: u64) -> Option<u64> { return try f(n) }
+
+struct HO { o: Option<u64> }
+
+fn argo(o: Option<u64>) -> u64 { o ?? 9 }
+
+pub fn let_u8_infer(s: State) -> bool {
+    let i = 0
+    let b: u8 = i
+    (i.wrapping_add(255) + 0) == 255 && b == 0
+}
+
+pub fn catch_prec_5(s: State) -> bool {
+    (1 + f(0)? catch { _ => 5 }) == 5
+}
+
+pub fn catch_bare(s: State) -> bool {
+    let r = f(0) catch { _ => 5 }
+    r == 5
+}
+
+fn g_ask_is_option_body() -> bool fails { Bad } {
+    let r = g(2)?
+    r is .Some(2)
+}
+
+pub fn g_ask_is_option(s: State) -> bool { (try g_ask_is_option_body()) is .Ok(true) }
+
+pub fn g_coalesce_opt(s: State) -> bool {
+    let r = g(2) ?? .None
+    r is .Some(2)
+}
+
+fn pop_opt_body() -> bool fails { std.NotFound } {
+    let v: Vec<Option<u64>> = [.None, .Some(3)]
+    let x = v.pop()?
+    x is .Some(3)
+}
+
+pub fn pop_opt(s: State) -> bool { (try pop_opt_body()) is .Ok(true) }
+
+pub fn pop_opt_coalesce(s: State) -> bool {
+    let v: Vec<Option<u64>> = [.None]
+    let x = v.pop() ?? .Some(1)
+    x is .None
+}
+
+pub fn try_to_option(s: State) -> bool {
+    let x: Option<u64> = try f(0)
+    x is .None
+}
+
+pub fn try_to_option_ret(s: State) -> bool {
+    tryopt(0) is .None && tryopt(3) is .Some(3)
+}
+
+pub fn try_to_option_return(s: State) -> bool {
+    tryoptr(0) is .None && tryoptr(3) is .Some(3)
+}
+
+pub fn try_to_option_field(s: State) -> bool {
+    HO { o: try f(3) }.o is .Some(3)
+}
+
+pub fn try_to_option_arg(s: State) -> bool {
+    argo(try f(0)) == 9
+}
+
+pub fn try_ok(s: State) -> bool {
+    (try f(4)).ok() is .Some(4)
+}
+
+pub fn ord(s: State) -> bool {
+    E.A < E.B { x: 9 } && E.B { x: 9 } < E.C { y: -4 } && E.B { x: 1 } < E.B { x: 2 } && E.C { y: -1 } < E.C { y: 1 }
+}
+
+pub fn ord_opt(s: State) -> bool {
+    let a: Option<u64> = .None
+    let b: Option<u64> = .Some(1)
+    a < b
+}
+
+pub fn tuple_ord(s: State) -> bool {
+    (E.A, 1u64) < (E.B { x: 1 }, 0u64)
+}
+
+pub fn tuple_cmp(s: State) -> bool {
+    (1u64, 2u64) < (1u64, 3u64)
+}
+
+pub fn opt_eq(s: State) -> bool {
+    let a: Option<u64> = .Some(1)
+    a == .Some(1)
+}
+
+pub fn vec_eq(s: State) -> bool {
+    let a: Vec<u64> = [1]
+    let b: Vec<u64> = [1]
+    a == b
+}
+
+pub fn str_lt(s: State) -> bool {
+    "a" < "b" && "" < "a"
+}
+
+pub fn bool_lt(s: State) -> bool {
+    false < true
+}
+
+// Defer, `is` patterns and closures
+
+struct Bad2 { n: u64 }
+
+@derive(Copy, Eq)
+enum EC { A, B { x: u64 }, C { y: i64, z: bool }, D(u64, u64) }
+
+struct Log { s: str = "" }
+
+fn Log.add(mut l: Log, s: str) { l.s.push(s) }
+
+fn d1(mut l: Log) -> u64 { defer l.add("a")
+    defer l.add("b")
+    l.add("c")
+    return l.s.len() }
+
+fn d2(mut l: Log) { let x = "1"
+    defer l.add(x)
+    let x = "2"
+    l.add(x) }
+
+fn d3(mut l: Log) { let x: u64 = 1
+    defer l.add("$x")
+    x = 2 }
+
+fn d4(mut l: Log, f: bool) fails { Bad } { errdefer l.add("e")
+    defer l.add("d")
+    if f { fail Bad {} }
+    l.add("n") }
+
+fn d5(mut l: Log, o: Option<u64>) -> Option<u64> { errdefer l.add("e")
+    let x = o?
+    .Some(x) }
+
+fn d6(mut l: Log) { for i in 0..3 { defer l.add("$i")
+        if i == 1 { continue }
+        if i == 2 { break }
+        l.add("x") }
+    l.add("z") }
+
+fn d7(mut l: Log) { if true { defer l.add("i")
+        l.add("j") }
+    l.add("k") }
+
+fn d8(mut n: u64) -> u64 { defer { n += 1 }
+    n }
+
+fn d9(mut l: Log, x: Option<u64>) -> u64 { defer l.add("1")
+    let .Some(v) = x else { defer l.add("2")
+        return 0 }
+    defer l.add("3")
+    v }
+
+const LIM: u64 = 4
+
+fn app(f: u64 -> u64 from { f }) -> u64 { f(3) }
+
+fn appm(mut n: u64, f: (mut u64) -> ()) { f(mut n) }
+
+pub fn defer_order(s: State) -> bool {
+    let l = Log {}
+    let n = d1(mut l)
+    l.s == "cba" && n == 1
+}
+
+pub fn defer_shadow(s: State) -> bool {
+    let l = Log {}
+    d2(mut l)
+    l.s == "21"
+}
+
+pub fn defer_late(s: State) -> bool {
+    let l = Log {}
+    d3(mut l)
+    l.s == "2"
+}
+
+pub fn errdefer(s: State) -> bool {
+    let l = Log {}
+    d4(mut l, true) ?? ()
+    d4(mut l, false) ?? ()
+    l.s == "dend"
+}
+
+pub fn errdefer_none(s: State) -> bool {
+    let l = Log {}
+    let a = d5(mut l, .None)
+    l.s == "" && a is .None
+}
+
+pub fn defer_loop(s: State) -> bool {
+    let l = Log {}
+    d6(mut l)
+    l.s == "x012z"
+}
+
+pub fn defer_block(s: State) -> bool {
+    let l = Log {}
+    d7(mut l)
+    l.s == "jik"
+}
+
+pub fn defer_value(s: State) -> bool {
+    let n: u64 = 4
+    let r = d8(mut n)
+    r == 4 && n == 5
+}
+
+pub fn defer_letelse(s: State) -> bool {
+    let l = Log {}
+    let a = d9(mut l, .None)
+    l.add("|")
+    let b = d9(mut l, .Some(4))
+    l.s == "21|31" && a == 0 && b == 4
+}
+
+pub fn is_scope_else(s: State) -> bool {
+    let v: u64 = 7
+    let o: Option<u64> = .Some(3)
+    let r = if o is .Some(v) && v > 5 { v } else { v }
+    r == 7
+}
+
+pub fn is_scope_let(s: State) -> bool {
+    let v: u64 = 7
+    let o: Option<u64> = .Some(3)
+    let r = o is .Some(v) && v == 3
+    r && v == 7
+}
+
+pub fn is_scope_or(s: State) -> bool {
+    let v: u64 = 7
+    let o: Option<u64> = .Some(3)
+    (o is .Some(v) && v == 4) || v == 7
+}
+
+pub fn is_eq(s: State) -> bool {
+    let o: Option<u64> = .Some(3)
+    o is .Some(_) == true
+}
+
+pub fn is_in_coalesce(s: State) -> bool {
+    let o: Option<u64> = .None
+    (o ?? 3) is 3
+}
+
+pub fn is_brace(s: State) -> bool {
+    let e = EC.C { y: -1, z: true }
+    if e is .C { y, .. } { assert y == -1 } else { assert false }
+    true
+}
+
+pub fn is_brace2(s: State) -> bool {
+    let e = EC.C { y: -1, z: true }
+    if e is .C { y, z } && z { assert y == -1 } else { assert false }
+    true
+}
+
+pub fn is_alt(s: State) -> bool {
+    let e = EC.C { y: -1, z: true }
+    e is .A | .C { .. } && !(e is .A | .B(_))
+}
+
+pub fn at_pat(s: State) -> bool {
+    let x: u64 = 3
+    match x { 0 => false, n => n == 3 }
+}
+
+pub fn neg_pat(s: State) -> bool {
+    let x: i64 = -3
+    match x { -3 => true, _ => false }
+}
+
+pub fn const_pat(s: State) -> bool {
+    let x: u64 = 4
+    match x { LIM => true, _ => false }
+}
+
+pub fn str_pat(s: State) -> bool {
+    match "ab" { "ab" => true, _ => false }
+}
+
+pub fn bool_pat(s: State) -> bool {
+    match (true, 1u64) { (true, 1) => true, _ => false }
+}
+
+pub fn clos_arg(s: State) -> bool {
+    let x: u64 = 5
+    app({ y => x * y }) == 15 && app { y => x + y } == 8
+}
+
+pub fn clos_mut_par(s: State) -> bool {
+    let n: u64 = 5
+    appm(mut n) { v => v += 2 }
+    n == 7
+}
+
+pub fn clos_write_cap(s: State) -> bool {
+    let t: u64 = 0
+    let r = app({ y => { t += y
+                t } })
+    t == 3 && r == 3
+}
+
+// Places, loops, operators and conversions
+
+struct P { n: u64 = 2, t: (u64, u64), v: Vec<u64> = [] }
+
+type Pct = u64 where self <= 100
+
+type Sg = i64 where self > -5 && self < 5
+
+fn two(mut a: u64, mut b: u64) { a += 1
+    b += a }
+
+fn nx(mut i: u64) -> u64 { i += 1
+    i }
+
+fn bmp(mut x: u64) -> u64 { x += 10
+    x }
+
+pub fn two_mut(s: State) -> bool {
+    let p = P { t: (1, 2) }
+    two(mut p.t.0, mut p.t.1)
+    p.t.0 == 2 && p.t.1 == 4
+}
+
+pub fn mut_elem(s: State) -> bool {
+    let p = P { v: [1, 2], t: (1, 2) }
+    two(mut p.n, mut p.v[1])
+    p.v[1] == 5 && p.n == 3
+}
+
+pub fn assign_order(s: State) -> bool {
+    let i: u64 = 0
+    let v: Vec<u64> = [0, 0, 0, 0]
+    v[nx(mut i)] = nx(mut i)
+    v[1] == 2 && v[2] == 0
+}
+
+pub fn assign_op_order(s: State) -> bool {
+    let i: u64 = 0
+    let v: Vec<u64> = [0, 0, 0, 0]
+    v[nx(mut i)] += nx(mut i)
+    v[1] == 2
+}
+
+pub fn op_once(s: State) -> bool {
+    let i: u64 = 0
+    let v: Vec<u64> = [0, 0, 0, 0]
+    v[nx(mut i)] += 5
+    v[1] == 5 && i == 1
+}
+
+pub fn op_rhs_mutates_old(s: State) -> bool {
+    let x: u64 = 1
+    x += bmp(mut x)
+    x == 12
+}
+
+pub fn bin_lhs_mutates(s: State) -> bool {
+    let x: u64 = 1
+    let y = x + bmp(mut x)
+    y == 12
+}
+
+pub fn arg_order(s: State) -> bool {
+    let x: u64 = 1
+    let y = std.num.max(x, bmp(mut x))
+    y == 11
+}
+
+pub fn arg_order2(s: State) -> bool {
+    let x: u64 = 1
+    let t = (x, bmp(mut x), x)
+    t.0 == 1 && t.1 == 11 && t.2 == 11
+}
+
+pub fn forelse(s: State) -> bool {
+    let r: u64 = for i in 0..3 { if i == 5 { break i } } else { 9 }
+    r == 9
+}
+
+pub fn forelse2(s: State) -> bool {
+    let xs: Vec<u64> = [3, 4]
+    let r = for x in xs { if x == 4 { break x * 2 } } else { 9 }
+    r == 8
+}
+
+pub fn for_incl(s: State) -> bool {
+    let n: u64 = 0
+    for i in 250u8..=255 { n += i.to_u64() }
+    n == 1515
+}
+
+pub fn for_neg(s: State) -> bool {
+    let n: i64 = 0
+    for i in -2i64..3 { n += i }
+    n == 0
+}
+
+pub fn for_rev_empty(s: State) -> bool {
+    let n: u64 = 0
+    for i in 5..2 { n += i }
+    n == 0
+}
+
+pub fn for_bound_change(s: State) -> bool {
+    let n: u64 = 3
+    let c: u64 = 0
+    for i in 0..n { n = 10
+        c += 1 }
+    c == 3
+}
+
+pub fn for_var_write(s: State) -> bool {
+    let c: u64 = 0
+    for i in 0..4 { i += 1
+        c += 1 }
+    c == 4
+}
+
+pub fn for_tuple(s: State) -> bool {
+    let c: u64 = 0
+    let xs: Vec<(u64, u64)> = [(1, 2), (3, 4)]
+    for (a, b) in xs { c += a * b }
+    c == 14
+}
+
+pub fn refine_trap_ok(s: State) -> bool {
+    Pct.check(5) is .Some(_) && Pct.check(101) is .None
+}
+
+pub fn refine_arith(s: State) -> bool {
+    let p: Pct = 100
+    let q = p + 5
+    q == 105
+}
+
+pub fn sg(s: State) -> bool {
+    let p = Sg(-3)
+    p < 0 && Sg.check(-5) is .None
+}
+
+pub fn shl_keep(s: State) -> bool {
+    let x: u8 = 0xff
+    x << 4 == 0xf0
+}
+
+pub fn shl_i8(s: State) -> bool {
+    let x: i8 = 1
+    x << 7 == -128
+}
+
+pub fn shl_i8b(s: State) -> bool {
+    let x: i8 = -1
+    x << 1 == -2 && x >> 7 == -1
+}
+
+pub fn shift_cnt(s: State) -> bool {
+    let x: u64 = 1
+    let n: u8 = 3
+    x << n == 8
+}
+
+pub fn not_i(s: State) -> bool {
+    let x: i8 = 5
+    ~x == -6
+}
+
+pub fn cmp_width(s: State) -> bool {
+    let x: u8 = 5
+    let y: u64 = 5
+    x == y && x <= y
+}
+
+pub fn tuple_nested(s: State) -> bool {
+    let t: ((u64, u64), u64) = ((1, 2), 3)
+    t.0.1 = 9
+    t.0.1 == 9 && t.1 == 3
+}
+
+pub fn method_chain(s: State) -> bool {
+    let s = "  ab "
+    .trim()
+    .len()
+    s == 2
+}
+
+pub fn newline_paren(s: State) -> bool {
+    let x: u64 = 3
+    (x)
+    x == 3
+}
+
+pub fn newline_minus(s: State) -> bool {
+    let x: i64 = 3
+    let y = x
+    - 2
+    y == 1
+}
+
+pub fn newline_op(s: State) -> bool {
+    let a = true
+    && false
+    || true
+    a
+}
+
+pub fn newline_op_tight(s: State) -> bool {
+    let a = true
+    &&false
+    !a
+}
+
+pub fn newline_star_tight(s: State) -> bool {
+    let a: u64 = 2
+    *3
+    a == 6
+}
+
+pub fn newline_plus_tight(s: State) -> bool {
+    let a: u64 = 2
+    +3
+    a == 5
+}
+
+pub fn newline_coalesce(s: State) -> bool {
+    let o: Option<u64> = .None
+    let a = o
+    ?? 3
+    a == 3
+}
+
+pub fn interp_uni(s: State) -> bool {
+    let a: u64 = 3
+    "$aé" == "3é"
+}
+
+pub fn octal(s: State) -> bool {
+    let x: u64 = 0o17
+    x == 15
+}
+
+pub fn esc(s: State) -> bool {
+    "\u{41}\t\x41".len() == 3
+}
+
+pub fn bin_and_eq(s: State) -> bool {
+    6u64 & 3 == 2
+}
+
+pub fn prec_shift(s: State) -> bool {
+    1u64 << 2 + 1 == 8
+}
+
+pub fn prec_bits(s: State) -> bool {
+    1u64 | 2 ^ 3 & 1 == 3
+}
+
+pub fn mix_and_or(s: State) -> bool {
+    true || false && false
+}
+
+pub fn cmp_eq(s: State) -> bool {
+    1u64 < 2 == true
+}
+
+pub fn cmp_chain_ne(s: State) -> bool {
+    1u64 < 2 != false
+}
+
+pub fn conv(s: State) -> bool {
+    let x: i64 = -1
+    x.to_u8() == 255 && x.to_u32().to_u64() == 4294967295 && x.to_u64() == std.u64.MAX
+}
+
+pub fn lit_min(s: State) -> bool {
+    let x: i64 = -9223372036854775808
+    let y: i8 = -128
+    x == std.i64.MIN && y == std.i8.MIN
+}
+
+pub fn block_expr(s: State) -> bool {
+    let x: u64 = { let y: u64 = 2
+        y * 2 }
+    x == 4
+}
+
+pub fn tuple_let(s: State) -> bool {
+    let (a, b) = (1u64, "x")
+    a == 1 && b == "x"
+}
+
+pub fn struct_let(s: State) -> bool {
+    let P { n, .. } = P { n: 4, t: (1, 2) }
+    n == 4
+}
+
+// Catch, enums, generics and loops
+
+@derive(Copy, Eq)
+enum Err3 { Low, High { n: u64 } }
+
+@derive(Copy, Eq)
+enum Err4 { Low, Other }
+
+fn e3(n: u64) -> u64 fails { Err3, Err4, Bad2 } { if n == 0 { fail Err3.Low }
+    if n == 1 { fail Err4.Low }
+    if n == 2 { fail Bad2 { n: 5 } }
+    if n == 3 { fail Err3.High { n: 8 } }
+    n }
+
+fn c3(n: u64) -> u64 { e3(n)? catch { Err4.Low => 100, Err3.Low => 200, Bad2 { n } => n, Err3.High { n } if n > 100 => 1, Err3.High { n } => n * 2, Err4.Other => 0 } }
+
+fn low(n: u64) -> u64 fails { Err3 } { if n == 0 { fail Err3.Low }
+    n }
+
+fn tryret(n: u64) -> u64 { let r = try { if n == 1 { return 77 }
+        low(n)? }
+    if r is .Ok(v) { v } else { 0 } }
+
+fn askres(r: Result<u64, Bad>) -> Result<bool, Bad> { let x = r?
+    .Ok(x == 3) }
+
+fn askfail(r: Result<u64, Bad>) -> u64 fails { Bad } { r? }
+
+fn asknest(o: Option<Option<u64>>) -> Option<u64> { let x = o?
+    x }
+
+fn q3() -> Option<u64> { let o: Option<u64> = .Some(4)
+    .Some(o? + 1) }
+
+@derive(Copy, Eq)
+enum My { Empty, Full(u64) }
+
+fn my(m: My) -> My { let x = m?
+    .Full(x + 1) }
+
+@overflow(wrap)
+fn wr(x: u8) -> u8 { x + 1 }
+
+fn gmax<T: std.Ord + std.Clone>(a: T, b: T) -> T { if a < b { b.clone() } else { a.clone() } }
+
+struct St<T> { items: Vec<T> = [], n: u64 = 0 }
+
+fn St.put<T>(mut s: St<T>, move x: T) { s.items.push(move x)
+    s.n += 1 }
+
+const A1: u64 = B1 + 1
+
+const B1: u64 = 4 * C1
+
+const C1: u64 = 2
+
+const T1: [u8; 3] = [1, 2, 3]
+
+const S1: str = "ab"
+
+fn find(xs: Vec<Vec<u64>>, w: u64) -> Option<u64> { for i in 0..xs.len() { for x in xs[i] { if x == w { return .Some(i) } } }
+    .None }
+
+struct Rw { n: u64, sub: Vec<u64> = [] }
+
+fn mk() -> fn(u64) -> u64 { { x => x + C1 } }
+
+fn dbl(x: u64) -> u64 { x * 2 }
+
+pub fn catch_enums(s: State) -> bool {
+    c3(0) == 200 && c3(1) == 100 && c3(2) == 5 && c3(3) == 16 && c3(4) == 4
+}
+
+pub fn catch_e(s: State) -> bool {
+    let r = low(0)? catch { e => if e == Err3.Low { 3 } else { 4 } }
+    r == 3
+}
+
+fn try_block_body() -> bool fails { Bad } {
+    let r = try { low(0)? + 1 }
+    r is .Err(.Low)
+}
+
+pub fn try_block(s: State) -> bool { (try try_block_body()) is .Ok(true) }
+
+fn try_block_ret_body() -> bool fails { Bad } {
+    let r = try { low(2)? + 1 }
+    r is .Ok(3)
+}
+
+pub fn try_block_ret(s: State) -> bool { (try try_block_ret_body()) is .Ok(true) }
+
+pub fn return_in_try(s: State) -> bool {
+    tryret(1) == 77 && tryret(0) == 0
+}
+
+pub fn ask_res(s: State) -> bool {
+    askres(.Ok(3)) is .Ok(true) && askres(.Err(Bad {})) is .Err(_)
+}
+
+pub fn ask_res_in_fails(s: State) -> bool {
+    (try askfail(.Err(Bad {}))) is .Err(_)
+}
+
+pub fn ask_nest(s: State) -> bool {
+    asknest(.Some(.Some(3))) is .Some(3) && asknest(.None) is .None && asknest(.Some(.None)) is .None
+}
+
+pub fn ask_expr(s: State) -> bool {
+    q3() is .Some(5)
+}
+
+pub fn ask_my(s: State) -> bool {
+    my(.Full(2)) is .Full(3) && my(.Empty) is .Empty
+}
+
+pub fn coalesce_my(s: State) -> bool {
+    let m: My = .Empty
+    (m ?? 4) == 4
+}
+
+pub fn nested_or(s: State) -> bool {
+    let o: Option<My> = .Some(.Full(3))
+    o is .Some(.Empty) | .Some(.Full(3)) && !(o is .Some(.Full(1) | .Empty) | .None)
+}
+
+pub fn wrap(s: State) -> bool {
+    wr(255) == 0
+}
+
+pub fn generic(s: State) -> bool {
+    gmax(3u8, 200) == 200
+}
+
+pub fn generic_st(s: State) -> bool {
+    let s: St<u8> = St { items: [] }
+    s.put(200)
+    s.items[0] == 200 && s.n == 1
+}
+
+pub fn consts(s: State) -> bool {
+    A1 == 9 && T1[1] == 2 && T1.len() == 3 && S1.len() == 2
+}
+
+pub fn labels_loop(s: State) -> bool {
+    let n: u64 = 0
+    for i in 0..5 { for j in 0..5 { if j == 2 { break }
+            if i == 3 { continue }
+            n += 1 } }
+    n == 8
+}
+
+pub fn ret_nested(s: State) -> bool {
+    find([[1], [2, 3]], 3) is .Some(1)
+}
+
+pub fn loop_brk(s: State) -> bool {
+    let n: u64 = 0
+    let r: u64 = loop { n += 1
+        if n == 4 { break n * 2 } }
+    r == 8
+}
+
+pub fn loop_state_continue_nested(s: State) -> bool {
+    let r = loop (i: u64 = 0, a: u64 = 0) { if i == 5 { break a }
+        if i % 2 == 0 { continue(i + 1, a) }
+        continue(i + 1, a + i) }
+    r == 4
+}
+
+pub fn loop_state_mut(s: State) -> bool {
+    let r = loop (i: u64 = 0) { i += 1
+        if i > 5 { break i }
+        continue(i + 1) }
+    r == 7
+}
+
+pub fn while_is(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    let n: u64 = 0
+    while (try v.pop()).ok() is .Some(x) { n = n * 10 + x }
+    n == 321
+}
+
+pub fn while_brk(s: State) -> bool {
+    let i: u64 = 0
+    while true { i += 1
+        if i == 3 { break } }
+    i == 3
+}
+
+pub fn for_mut_brk(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    for x in mut v { x += 10
+        if x == 12 { break } }
+    v[0] == 11 && v[1] == 12 && v[2] == 3
+}
+
+pub fn for_mut_rec(s: State) -> bool {
+    let v: Vec<Rw> = [Rw { n: 1 }, Rw { n: 2 }]
+    for r in mut v { r.n *= 2
+        r.sub.push(r.n) }
+    v[1].n == 4 && v[1].sub[0] == 4
+}
+
+pub fn for_mut_field(s: State) -> bool {
+    let v = Rw { n: 1, sub: [1, 2] }
+    for x in mut v.sub { x += v.n }
+    v.sub[1] == 3
+}
+
+pub fn for_arr(s: State) -> bool {
+    let v: [u64; 3] = [1, 2, 3]
+    for x in mut v { x += 1 }
+    let t: u64 = 0
+    for x in v { t += x }
+    t == 9
+}
+
+pub fn for_slice(s: State) -> bool {
+    let v: [u64; 3] = [1, 2, 3]
+    let t: u64 = 0
+    for x in v[1..] { t += x }
+    t == 5
+}
+
+pub fn str_idx(s: State) -> bool {
+    let s = "abc"
+    s[1..] == "bc" && s[..1] == "a" && s.len == 3
+}
+
+pub fn arr_val(s: State) -> bool {
+    let a: [u64; 2] = [1, 2]
+    let b = a
+    b[0] = 9
+    a[0] == 1
+}
+
+pub fn copy_en(s: State) -> bool {
+    let a = Rw { n: 1 }
+    let b = a.clone()
+    b.n = 3
+    a.n == 1
+}
+
+pub fn upd(s: State) -> bool {
+    let a = Rw { n: 1, sub: [1] }
+    let b = Rw { n: 2, ..a }
+    b.sub.len() == 1 && b.n == 2
+}
+
+pub fn fnptr(s: State) -> bool {
+    let y: u64 = 3
+    let f: fn(u64) -> u64 = { x => x + 1 }
+    f(y) == 4
+}
+
+pub fn fnret(s: State) -> bool {
+    let f = mk()
+    f(1) == 3
+}
+
+pub fn fn_nm(s: State) -> bool {
+    let f: fn(u64) -> u64 = dbl
+    f(4) == 8
+}
+
+// Writes through slices
+
+fn fill(mut s: [u64]) { s[0] = 9 }
+
+fn fillv(mut s: Vec<u64>) { s[0] = 9 }
+
+fn half(mut s: [u64]) { fill(mut s[1..]) }
+
+struct H { v: Vec<u64> }
+
+fn inc(mut a: u64) { a += 1 }
+
+fn ap(mut s: [u64], f: (mut [u64]) -> ()) { f(mut s) }
+
+fn ln(mut s: [u64]) -> u64 { s.len() }
+
+pub fn mut_slice(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    fill(mut v[1..3])
+    v[1] == 9 && v[0] == 1
+}
+
+pub fn mut_slice_open(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    fill(mut v[2..])
+    fill(mut v[..1])
+    v[2] == 9 && v[0] == 9 && v[1] == 2
+}
+
+pub fn mut_slice_full(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    fill(mut v[..])
+    fill(mut v)
+    v[0] == 9
+}
+
+pub fn mut_slice_arr(s: State) -> bool {
+    let v: [u64; 3] = [1, 2, 3]
+    fill(mut v[1..])
+    v[1] == 9
+}
+
+pub fn mut_slice_nested(s: State) -> bool {
+    let h = H { v: [1, 2, 3] }
+    half(mut h.v)
+    half(mut h.v[1..])
+    h.v[1] == 9 && h.v[2] == 9 && h.v[0] == 1
+}
+
+pub fn mut_slice_of_slice(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    fill(mut v[1..][1..])
+    v[2] == 9
+}
+
+pub fn slice_mut(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    fill(mut v.slice_mut(1, 3))
+    v[1] == 9
+}
+
+pub fn view_of_mut(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    fill(mut v.view_of_mut())
+    v[0] == 9
+}
+
+pub fn mut_paren(s: State) -> bool {
+    let x: u64 = 1
+    inc(mut (x))
+    x == 2
+}
+
+pub fn mut_lit(s: State) -> bool {
+    inc(mut 3)
+    true
+}
+
+pub fn mut_tmp(s: State) -> bool {
+    fillv(mut [1, 2])
+    true
+}
+
+pub fn let_move_view(s: State) -> bool {
+    let h = H { v: [1, 2] }
+    let r = h.v.clone()
+    r.push(3)
+    h.v.len() == 2
+}
+
+pub fn index_mut_str(s: State) -> bool {
+    let s: Vec<str> = ["a"]
+    s[0].push("b")
+    s[0] == "ab"
+}
+
+pub fn clos_mut_slice(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    ap(mut v[1..]) { s => s[0] = 4 }
+    v[1] == 4
+}
+
+pub fn struct_arr(s: State) -> bool {
+    let h = H { v: [1, 2, 3] }
+    let a = h.v
+    a.len() == 3
+}
+
+pub fn callee_sees_len(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    let k = ln(mut v[1..])
+    k == 2
+}
+
+// Order of evaluation and wrapping
+
+fn boom() -> u64 fails { Bad } { fail Bad {} }
+
+fn a1(mut v: Vec<u64>) fails { Bad } { v[9] = boom()? }
+
+fn a2(mut v: Vec<u64>) fails { Bad } { v[9] += boom()? }
+
+struct HN { v: Vec<u64>, n: u64 = 0 }
+
+fn setn(mut h: HN) -> u64 { h.v = [5, 6, 7]
+    h.n = 4
+    9 }
+
+struct Df { a: u8, b: u8 }
+
+fn df(mut l: str, s: str) -> u8 { l.push(s)
+    1 }
+
+@overflow(wrap)
+fn wsh(x: u8, n: u8) -> u8 { x << n }
+
+@overflow(wrap)
+fn wneg(x: i8) -> i8 { -x }
+
+@overflow(wrap)
+fn wmul(x: u8) -> u8 { x * 3 - 200 }
+
+@overflow(wrap)
+fn wcomp(x: u8) -> u8 { let y = x
+    y += 10
+    y }
+
+enum Op9 { Nop, Two(u64), Three { z: u64 } }
+
+struct Kt { v: [u64; 1] }
+
+const KS: Kt = Kt { v: [3] }
+
+type Even = u64 where self % STEP == 0
+
+const STEP: u64 = 2
+
+fn takes(e: Even) -> u64 { e / 2 }
+
+pub fn oob_then_fail(s: State) -> bool {
+    let v: Vec<u64> = [1]
+    (try a1(mut v)) is .Err(_)
+}
+
+pub fn oob_op_then_fail(s: State) -> bool {
+    let v: Vec<u64> = [1]
+    (try a2(mut v)) is .Err(_)
+}
+
+pub fn rhs_replaces(s: State) -> bool {
+    let h = HN { v: [1] }
+    h.v[0] = setn(mut h)
+    h.v[0] == 9 && h.v[1] == 6 && h.n == 4
+}
+
+pub fn rhs_replaces2(s: State) -> bool {
+    let h = HN { v: [1] }
+    h.n = setn(mut h)
+    h.n == 9 && h.v.len() == 3
+}
+
+pub fn op_field(s: State) -> bool {
+    let h = HN { v: [1], n: 1 }
+    h.n += setn(mut h)
+    h.n == 10
+}
+
+pub fn op_elem(s: State) -> bool {
+    let h = HN { v: [1], n: 1 }
+    h.v[0] += setn(mut h)
+    h.v[0] == 10
+}
+
+pub fn res_lt(s: State) -> bool {
+    let a: Result<u64, u64> = .Ok(5)
+    let b: Result<u64, u64> = .Err(1)
+    a < b
+}
+
+pub fn vec_lt(s: State) -> bool {
+    let a: Vec<u64> = [1]
+    let b: Vec<u64> = [2]
+    a < b
+}
+
+pub fn field_order(s: State) -> bool {
+    let l = ""
+    let d = Df { b: df(mut l, "b"), a: df(mut l, "a") }
+    l == "ba" && d.a == 1
+}
+
+pub fn rec_upd(s: State) -> bool {
+    let l = ""
+    let o = Df { a: 5, b: 6 }
+    let d = Df { b: df(mut l, "b"), ..o }
+    d.a == 5 && d.b == 1
+}
+
+pub fn wrap_shift(s: State) -> bool {
+    wsh(1, 9) == 2
+}
+
+pub fn wrap_neg(s: State) -> bool {
+    wneg(std.i8.MIN) == std.i8.MIN
+}
+
+pub fn wrap_mul(s: State) -> bool {
+    wmul(100) == 100
+}
+
+pub fn wrap_comp(s: State) -> bool {
+    wcomp(250) == 4
+}
+
+pub fn enum_in_vec(s: State) -> bool {
+    let v: Vec<Op9> = [.Nop, .Two(4), .Three { z: 5 }]
+    let t: u64 = 0
+    for o in v { t += match o { .Nop => 1, .Two(n) => n, .Three { z } => z } }
+    t == 10
+}
+
+pub fn const_recv(s: State) -> bool {
+    LIM.to_u8() == 4 && std.u64.MAX.to_u8() == 255 && KS.v.len() == 1 && KS.v[0] == 3
+}
+
+pub fn refined_const(s: State) -> bool {
+    let n: u64 = 3
+    Even.check(n) is .None && Even.check(4) is .Some(_) && Even(8) == 8
+}
+
+pub fn refined_param(s: State) -> bool {
+    takes(Even(8)) == 4
+}
+
+// Precedence, errors and refined types
+
+struct Worse { n: u64 }
+
+@derive(Copy, Eq, Ord)
+enum Lv { Lo, Mid(u64), Hi { n: u64, m: u64 } }
+
+fn boom_w(n: u64) -> u64 fails { Bad } { if n == 0 { fail Bad {} }
+    n }
+
+fn ed(mut l: Log, k: u64) -> u64 fails { Bad } { defer l.add("1")
+    errdefer l.add("2")
+    defer l.add("3")
+    for i in 0..3 { defer l.add("i")
+        errdefer l.add("j")
+        if i == k { return boom_w(k)? } }
+    l.add("e")
+    7 }
+
+fn dfail(mut l: Log) -> u64 { let r = { defer l.add("a")
+        boom_w(0)? } catch { Bad {} => { l.add("b")
+            5 } }
+    r }
+
+fn argf(a: u64, b: u64) -> u64 { a * 10 + b }
+
+fn tick(mut n: u64) -> u64 { n += 1
+    n }
+
+fn both(n: u64) -> u64 fails { Bad, Worse } { if n > 5 { fail Worse { n } }
+    boom_w(n)? + 1 }
+
+fn all(n: u64) -> u64 { both(n)? catch { Worse { n: 9 } => 90, Worse { n } if n % 2 == 0 => n, Worse { .. } => 1, Bad {} => 2 } }
+
+type Slot = u64 where self < 4
+
+struct Sl { s: Slot = 2 }
+
+fn nxt(s: Slot) -> Option<Slot> { Slot.check(s + 1) }
+
+pub fn ed_ret_fail(s: State) -> bool {
+    let l = Log {}
+    let r = try ed(mut l, 0)
+    r is .Err(_) && l.s == "ji321"
+}
+
+fn ed_ret_ok_body() -> bool fails { Bad } {
+    let l = Log {}
+    ed(mut l, 1)? == 1 && l.s == "ii31"
+}
+
+pub fn ed_ret_ok(s: State) -> bool { (try ed_ret_ok_body()) is .Ok(true) }
+
+fn ed_fall_body() -> bool fails { Bad } {
+    let l = Log {}
+    ed(mut l, 9)? == 7 && l.s == "iiie31"
+}
+
+pub fn ed_fall(s: State) -> bool { (try ed_fall_body()) is .Ok(true) }
+
+pub fn defer_catch_order(s: State) -> bool {
+    let l = Log {}
+    dfail(mut l) == 5 && l.s == "ab"
+}
+
+pub fn arg_eval_order(s: State) -> bool {
+    let n: u64 = 0
+    let a = argf(tick(mut n), tick(mut n))
+    a == 12
+}
+
+pub fn bin_eval_order(s: State) -> bool {
+    let n: u64 = 0
+    let a = tick(mut n) * 10 + tick(mut n)
+    a == 12
+}
+
+pub fn short_circuit(s: State) -> bool {
+    let n: u64 = 0
+    let a = false && tick(mut n) == 1
+    let b = true || tick(mut n) == 1
+    n == 0 && !a && b
+}
+
+pub fn coalesce_lazy(s: State) -> bool {
+    let n: u64 = 0
+    let o: Option<u64> = .Some(4)
+    let a = o ?? tick(mut n)
+    a == 4 && n == 0
+}
+
+pub fn coalesce_right_assoc(s: State) -> bool {
+    let o: Option<u64> = .None
+    let p: Option<u64> = .Some(2)
+    (o ?? p ?? 9) == 2
+}
+
+pub fn cmp_op_chain(s: State) -> bool {
+    1u64 + 2 * 3 == 7 && (1u64 + 2) * 3 == 9 && 7u64 - 2 - 1 == 4 && 24u64 / 4 / 2 == 3 && 24u64 / 4 * 2 == 12 && 17u64 % 7 * 2 == 6
+}
+
+pub fn bits_prec(s: State) -> bool {
+    (1u64 << 3 >> 1) == 4 && (6u64 ^ 3 & 1) == 7 && (1u64 | 6 ^ 2) == 5 && (12u64 & 10 | 1) == 9 && (2u64 + 1 << 2) == 12 && (16u64 >> 1 + 1) == 4
+}
+
+pub fn cmp_bits(s: State) -> bool {
+    5u64 & 4 == 4 && 1u64 | 2 > 2
+}
+
+pub fn not_prec(s: State) -> bool {
+    !false && true && !(1u64 == 2) && !true || true
+}
+
+pub fn and_or(s: State) -> bool {
+    !(false && true || false) && (true || true && false) && !(true && false || false && true)
+}
+
+pub fn is_and_eq(s: State) -> bool {
+    let o: Option<u64> = .Some(3)
+    o is .Some(3) && 1u64 == 1 && !(o is .None)
+}
+
+pub fn arith_cmp(s: State) -> bool {
+    let a: u64 = 3
+    a + 1 > a && a * 2 >= a + 3 && a - 3 < 1 && a != 4
+}
+
+pub fn ord_derive(s: State) -> bool {
+    Lv.Lo < Lv.Mid(0) && Lv.Mid(9) < Lv.Hi { n: 0, m: 0 } && Lv.Mid(1) < Lv.Mid(2) && Lv.Hi { n: 1, m: 2 } < Lv.Hi { n: 1, m: 3 } && Lv.Mid(3) >= Lv.Mid(3)
+}
+
+pub fn sort_enums(s: State) -> bool {
+    let v: Vec<Lv> = [.Hi { n: 1, m: 1 }, .Lo, .Mid(2), .Mid(1)]
+    v.sort()
+    v[0] == .Lo && v[1] == .Mid(1) && v[3] == .Hi { n: 1, m: 1 }
+}
+
+pub fn nested_payload(s: State) -> bool {
+    let x: Option<Result<(u64, Lv), Worse>> = .Some(.Ok((4, .Mid(6))))
+    assert x is .Some(.Ok((4, .Mid(k)))) && k == 6
+    !(x is .Some(.Err(_)) | .None)
+}
+
+pub fn worse(s: State) -> bool {
+    let x: Result<u64, Worse> = .Err(Worse { n: 4 })
+    x is .Err(Worse { n }) && n == 4
+}
+
+pub fn guard_order(s: State) -> bool {
+    let r = match (3u64, true) { (n, false) => n, (n, true) if n > 5 => 100, (3, _) => 42, _ => 0 }
+    r == 42
+}
+
+pub fn or_bind_rest(s: State) -> bool {
+    let r = match Lv.Mid(5) { .Mid(n) | .Hi { n, .. } => n, .Lo => 0 }
+    r == 5
+}
+
+pub fn loop_nested_brk(s: State) -> bool {
+    let n: u64 = 0
+    let r = loop (i: u64 = 0) { for j in 0..10 { if j == i { break }
+            n += 1 }
+        if i == 3 { break i * 100 }
+        continue(i + 1) }
+    r == 300 && n == 6
+}
+
+pub fn while_cont(s: State) -> bool {
+    let i: u64 = 0
+    let t: u64 = 0
+    while i < 6 { i += 1
+        if i % 2 == 0 { continue }
+        t += i }
+    t == 9
+}
+
+pub fn for_else_ret(s: State) -> bool {
+    let xs: Vec<u64> = []
+    let r = for x in xs { break x } else { 3 }
+    r == 3
+}
+
+pub fn conv_signs(s: State) -> bool {
+    let a: i8 = -1
+    let b: u8 = 200
+    let c: i32 = -129
+    a.to_i64() == -1 && a.to_u64() == std.u64.MAX && b.to_i8() == -56 && b.to_i32() == 200 && c.to_i8() == 127 && a.to_u8().to_i32() == 255 && c.to_u16() == 65407
+}
+
+pub fn shr(s: State) -> bool {
+    let a: i32 = -8
+    let b: u32 = 4294967288
+    a >> 1 == -4 && b >> 1 == 2147483644 && (a >> 31) == -1
+}
+
+pub fn shl_trunc(s: State) -> bool {
+    let a: u16 = 0xffff
+    let b: i32 = 1
+    a << 8 == 0xff00 && b << 31 == std.i32.MIN && a << 0 == a
+}
+
+pub fn widths(s: State) -> bool {
+    std.u8.MAX == 255 && std.i16.MIN == -32768 && std.u32.MAX == 4294967295 && std.i64.MAX == 9223372036854775807
+}
+
+pub fn rem_signs(s: State) -> bool {
+    (-7i64 % 3 == -1 && 7i64 % -3 == 1 && -7i64 / 3 == -2 && -7i64 % -3 == -1)
+}
+
+pub fn tuple_cmp_w(s: State) -> bool {
+    let t = (1u64, "b", true)
+    t == (1u64, "b", true) && t < (1u64, "c", false) && t.1 == "b"
+}
+
+pub fn chain(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3, 4]
+    let n = v
+    .clone()
+    .filter { x => x % 2 == 0 }
+    .len()
+    n == 2
+}
+
+pub fn try_defaults(s: State) -> bool {
+    let a: Option<u64> = try boom_w(0)
+    let b = boom_w(0) ?? 8
+    let c = boom_w(3) ?? 8
+    let d = boom_w(0)? catch { Bad {} => 6 }
+    let e = try boom_w(5)
+    a is .None && b == 8 && c == 3 && d == 6 && e is .Ok(5)
+}
+
+pub fn catch_arms(s: State) -> bool {
+    all(9) == 90 && all(8) == 8 && all(7) == 1 && all(0) == 2 && all(3) == 4
+}
+
+pub fn clos_count(s: State) -> bool {
+    let v: Vec<u64> = [1, 2, 3]
+    let seen: u64 = 0
+    let big = v.any { x => { seen += 1
+            x > 1 } }
+    big && seen == 2
+}
+
+pub fn slot(s: State) -> bool {
+    let s: Slot = 3
+    nxt(s) is .None && nxt(2) is .Some(3) && Sl {}.s == 2 && Slot(1) + 1 == 2
+}
+
+pub fn slot_guard(s: State) -> bool {
+    let n: u64 = 3
+    let s: Slot = if n < 4 { n } else { 0 }
+    s == 3
+}
+
+// Strings, characters, layout and shadowing
+
+fn min(a: u64, b: u64) -> u64 { 77 }
+
+struct NotFound { n: u64 = 3 }
+
+fn nf(v: bool) -> u64 { let xs: Vec<u64> = []
+    (if v { xs.pop()? } else { fail NotFound {} }) catch { NotFound { n } => n, std.NotFound {} => 50 } }
+
+struct U { a: u8 = 7, b: Option<u8> = .None, c: Vec<u8> = [], d: EH = .B, e: str = "x" }
+
+@derive(Copy, Eq)
+enum EH { A, B }
+
+fn sw(mut a: Vec<u64>, mut b: Vec<u64>) { let t = a.clone()
+    a = b.clone()
+    b = t }
+
+struct W { p: Vec<u64>, q: Vec<u64>, in2: U = U {} }
+
+fn deep(mut w: W) { inc_h(mut w.in2.a)
+    inc_h(mut w.in2.a) }
+
+fn inc_h(mut a: u8) { a += 1 }
+
+fn early(mut a: u64) fails { NotFound } { a = 5
+    fail NotFound {} }
+
+fn thrice(f: () -> u64 from { f }) -> u64 { f() + f() + f() }
+
+fn two2(f: (u64, u64) -> bool from { f }) -> bool { f(1, 2) }
+
+fn genid<T>(move x: T) -> T { x }
+
+pub fn dollar(s: State) -> bool {
+    "$$x" == "\x24x"
+}
+
+pub fn dollar2(s: State) -> bool {
+    let a: u64 = 1
+    "$a$$x$5 $ 5$" == "1\x24x\x245 \x24 5\x24"
+}
+
+pub fn dollar3(s: State) -> bool {
+    let a: u64 = 1
+    "${a}${a + 1}$$${a}" == "12\x241"
+}
+
+pub fn nest(s: State) -> bool {
+    let a: u64 = 1
+    "${"in ${a + 1} }"}!" == "in 2 }!"
+}
+
+pub fn nest2(s: State) -> bool {
+    let a: u64 = 1
+    "${if a == 1 { "{" } else { "x" }}" == "{"
+    }
+
+pub fn uni(s: State) -> bool {
+    let a: u64 = 1
+    "${a}é" == "1é"
+}
+
+pub fn uni2(s: State) -> bool {
+    let a: u64 = 1
+    "$aé".len() == 3
+}
+
+pub fn show_big(s: State) -> bool {
+    let a = std.u64.MAX
+    let b = std.i64.MIN
+    let c: u8 = 200
+    let d: i8 = -100
+    "$a $b $c $d" == "18446744073709551615 -9223372036854775808 200 -100"
+}
+
+pub fn char(s: State) -> bool {
+    let c: u8 = 'a'
+    c == 97 && c - 'a' == 0 && '\n' == c - 87 && '\'' == 39u8 && '\0' == 0u8
+}
+
+pub fn suffix_hex(s: State) -> bool {
+    0xffu8 == 255 && 0b101u64 == 5 && 1_000u64 == 1000
+}
+
+pub fn octal_h(s: State) -> bool {
+    let x: u64 = 0o17
+    x == 15
+}
+
+pub fn raw(s: State) -> bool {
+    r"a$b\n" == "a\x24b\\n" && r#"a"b"# == "a\"b"
+}
+
+pub fn bytes(s: State) -> bool {
+    let b = b"a\x01$"
+    b.len() == 3 && b[1] == 1 && b[2] == 36
+}
+
+pub fn esc_u(s: State) -> bool {
+    "\u{41}" == "A"
+}
+
+pub fn semi(s: State) -> bool {
+    let x: u64 = { let y: u64 = 1; y + 1 }; let z = x; z == 2
+}
+
+pub fn comment(s: State) -> bool {
+    let x: u64 = 1 // hi { "
+    // more
+    + 2
+    assert x == 3
+    true
+}
+
+pub fn chain_cmt(s: State) -> bool {
+    let x = "ab"
+    // c
+    .len()
+    x == 2
+}
+
+pub fn if_else_nl(s: State) -> bool {
+    let x: u64 = if false { 1 }
+    else { 2 }
+    x == 2
+}
+
+pub fn multi_call(s: State) -> bool {
+    let x = std.num.max(
+        1u64,
+        2,
+    )
+    x == 2
+}
+
+pub fn unit_cmp(s: State) -> bool {
+    () == ()
+}
+
+pub fn match_tuple_guard(s: State) -> bool {
+    let r = match (1u64, 2u64) { (a, b) if a > b => 1u64, (1, b) => b + 5, _ => 0 }
+    r == 7
+}
+
+pub fn match_block(s: State) -> bool {
+    let x: u64 = 3
+    let r = match x { 0 => { 1u64 }
+        n if n > 5 => { 2 }
+        n => { let k = n * 2
+            k + 1 } }
+    r == 7
+}
+
+pub fn match_fallthru_guard(s: State) -> bool {
+    let r = match Option<u64>.Some(3) { .Some(n) if n > 5 => 1u64, .Some(n) => n, .None => 0 }
+    r == 3
+}
+
+pub fn if_pattern_paren(s: State) -> bool {
+    let o: Option<u64> = .Some(3)
+    if (o is .Some(v)) && v == 3 { assert v == 3 } else { assert false }
+    true
+}
+
+pub fn is_and_and(s: State) -> bool {
+    let o: Option<u64> = .Some(3)
+    let p: Option<u64> = .Some(4)
+    if o is .Some(a) && p is .Some(b) && a < b { assert a + b == 7 } else { assert false }
+    true
+}
+
+pub fn is_rhs_or(s: State) -> bool {
+    let o: Option<u64> = .Some(3)
+    !(o is .Some(3) && false) || false
+}
+
+pub fn neg_unary_not(s: State) -> bool {
+    let a = false
+    !a && !!true
+}
+
+pub fn neg_neg(s: State) -> bool {
+    let a: i64 = 3
+    (- -a == 3 && 5 - -a == 8)
+}
+
+pub fn neg_mul(s: State) -> bool {
+    let a: i64 = 3
+    (-a * 2 == -6 && -a % 2 == -1 && -7i64 / 2 == -3 && 7i64 % -2 == 1 && 7i64 / -2 == -3)
+}
+
+pub fn neg_meth(s: State) -> bool {
+    let a: i64 = 3
+    (-a.to_i32() == -3i32)
+}
+
+pub fn own_std_name(s: State) -> bool {
+    min(1, 2) == 77 && nf(true) == 50 && nf(false) == 3
+}
+
+pub fn defaults(s: State) -> bool {
+    let u = U {}
+    u.c.push(3)
+    let w = U { b: .Some(3), ..u }
+    u.a == 7 && w.c[0] == 3 && w.d == .B && w.e == "x" && u.b is .None
+}
+
+pub fn mut_fields(s: State) -> bool {
+    let w = W { p: [1], q: [2, 3] }
+    sw(mut w.p, mut w.q)
+    w.in2.c.push(9)
+    w.p.len() == 2 && w.q[0] == 1 && w.in2.c[0] == 9
+}
+
+pub fn mut_nested(s: State) -> bool {
+    let ws: Vec<W> = [W { p: [], q: [] }]
+    deep(mut ws[0])
+    ws[0].in2.a == 9
+}
+
+pub fn mut_kept_on_fail(s: State) -> bool {
+    let a: u64 = 1
+    let r = early(mut a) catch { NotFound { n } => () }
+    a == 5
+}
+
+pub fn clos_state(s: State) -> bool {
+    let n: u64 = 0
+    let r = thrice() { n += 1
+        n }
+    r == 6 && n == 3
+}
+
+pub fn clos_ret(s: State) -> bool {
+    let r = thrice({ => { if true { return 2 }
+                9 } })
+    r == 6
+}
+
+pub fn clos_two(s: State) -> bool {
+    two2 { a, b => a < b }
+}
+
+pub fn gen_lit(s: State) -> bool {
+    let x: u8 = genid(200)
+    x == 200
+}
+
+pub fn try_pop_opt(s: State) -> bool {
+    let v: Vec<Option<u64>> = [.None]
+    let r = try v.pop()
+    r is .Ok(.None)
+}
+
+pub fn shadow_in_block(s: State) -> bool {
+    let x: u64 = 1
+    { let x: u64 = 2
+        assert x == 2 }
+    if true { let x: u64 = 3
+        assert x == 3 }
+    let x = x + 10
+    let x = "$x!"
+    x == "11!"
+}
+
+pub fn assign_outer(s: State) -> bool {
+    let x: u64 = 1
+    { x = 5 }
+    for i in 0..2 { x += i }
+    x == 6
+}
+
+pub fn empty_block_unit(s: State) -> bool {
+    let f = {}
+    f == ()
+}
+
+pub fn vec_val_sem(s: State) -> bool {
+    let a: Vec<Vec<u64>> = [[1], [2]]
+    let b = a.clone()
+    b[0].push(7)
+    let c = b[0].clone()
+    c[0] = 9
+    a[0].len() == 1 && b[0].len() == 2 && b[0][0] == 1 && c[0] == 9
+}
+
+pub fn let_else_loop(s: State) -> bool {
+    let t: u64 = 0
+    let xs: Vec<Option<u64>> = [.Some(1), .None, .Some(4)]
+    for x in xs { let .Some(v) = x else { continue }
+        t += v }
+    t == 5
+}
+
+pub fn cont_coalesce(s: State) -> bool {
+    let t: u64 = 0
+    let xs: Vec<Option<u64>> = [.Some(1), .None, .Some(4)]
+    for x in xs { let v = x ?? continue
+        t += v }
+    t == 5
+}

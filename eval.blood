@@ -211,6 +211,12 @@ priv fn enum_of(g: Prog, v: V, line: u64) -> u64 fails { Fault } {
     hit
 }
 
+/// The definition of the variant `v` is, once its enum is known.
+priv fn case_of(g: Prog, v: V) -> u64 {
+    for c in g.nodes[v.t].kids { if g.nodes[c].s == v.s { return c } }
+    0
+}
+
 priv fn has_case(g: Prog, d: u64, name: str) -> bool {
     for c in g.nodes[d].kids { if g.nodes[c].s == name { return true } }
     false
@@ -539,7 +545,7 @@ fn matches(g: Prog, mut m: M, n: u64, v: V, env: u64) -> bool fails { Fault } {
                 }
             }
             if g.nodes[n].n == 2 {
-                let owner = if v.k == VK.Rec { g.defs.lookup(v.s) ?? 0 } else { find_case(g, g.nodes[n].ns, name, kids, line)? }
+                let owner = if v.k == VK.Rec { g.defs.lookup(v.s) ?? 0 } else if v.t != 0 && g.nodes[v.t].k == K.Enum { case_of(g, v) } else { find_case(g, g.nodes[n].ns, name, kids, line)? }
                 for q in kids {
                     for i in 0..g.nodes[owner].kids.len() {
                         if g.nodes[g.nodes[owner].kids[i]].s != g.nodes[q].s || i >= v.kids.len() { continue }
