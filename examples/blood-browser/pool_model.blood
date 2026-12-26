@@ -1,0 +1,106 @@
+/// Drives the real functions of pkg/app/pool.blood with one worker and two jobs.
+///
+/// The worker is a process that Blood Browser starts and talks to over a socket. Here the process
+/// and the socket are replaced by the answers below. They include bytes that nobody asked for.
+namespace app
+
+// The kernel's side. Each answer listed is explored.
+// `recv` answers 4 bytes, "closed" (0) or "try again". `now_ns` is before or after every deadline.
+// tla-any start_process = (7, 9) | fail std.os.Errno { code: 11 }
+// tla-any Sys.recv = 4 | 0 | fail std.os.Errno { code: 11 }
+// tla-any Sys.send = 4096
+// tla-any Sys.close = 0
+// tla-any std.sys.ProcSys.kill = 0
+// tla-any std.sys.ProcSys.wait = 0 | 7
+// tla-any std.perf.now_ns = 0 | 99
+// tla-any resident = 0
+// tla-any js.PAGE_LIMIT = 4000
+// tla-any std.os.target = .Linux
+// tla-any Output.decode = ()
+// tla-any std.sys.Poll.register = ()
+// tla-any std.sys.Poll.modify = ()
+// tla-any std.sys.Poll.deregister = ()
+// tla-any std.sys.Interest.of = ()
+// tla-any std.sys.Stdio.eprintln = ()
+
+pub struct World {
+    pool: Pool
+    /// Jobs handed out so far. Their tickets are 1 and 2.
+    given: u64 = 0
+    /// Calls to `fill` that changed the worker, at most 3.
+    starts: u64 = 0
+    /// Tickets of cancelled jobs.
+    cancelled: Vec<u64> = []
+}
+
+pub fn init() -> World {
+    World { pool: Pool {
+        config: PoolConfig { size: 1, max_pages: 2 }, workers: [Worker { tx: [], rx: [] }], dead: [], finished: [], stats: PoolStats {}
+        env: [], flops: 0, retry_at: 0, next_look: 0, page_size: 1, scratch: [0, 0, 0, 0]
+    } }
+}
+
+/// Forgets counters and times that only grow, so the search ends.
+fn tidy(mut w: World) {
+    w.pool.stats = PoolStats {}
+    w.pool.flops = 0
+    w.pool.retry_at = 0
+    w.pool.next_look = 0
+    w.pool.dead = []
+    w.pool.workers[0].gen = 0
+    w.pool.workers[0].idle_since = 0
+    w.pool.workers[0].started = 0
+    if w.pool.workers[0].state is .Dying { w.pool.workers[0].deadline = 50 }
+}
+
+/// Starts a worker if the slot is empty.
+pub fn fill(mut w: World) {
+    if w.starts == 3 { return }
+    let was = w.pool.workers[0].state
+    w.pool.fill(mut ())
+    if w.pool.workers[0].state != was { w.starts += 1 }
+    tidy(mut w)
+}
+
+/// Hands the next job to the worker, if it is idle.
+pub fn give(mut w: World) {
+    if w.given == 2 { return }
+    let .Some(slot) = w.pool.idle() else { return }
+    w.given += 1
+    w.pool.give(mut (), slot, w.given, [], 50)
+    tidy(mut w)
+}
+
+/// The poller says that the worker's socket has something to read.
+pub fn event(mut w: World) {
+    w.pool.on_event(mut (), std.sys.PollEvent { token: token_of(0, 0), readable: true })
+    tidy(mut w)
+}
+
+/// The regular check of deadlines and dead workers.
+pub fn tick(mut w: World) {
+    w.pool.tick(mut ())
+    tidy(mut w)
+}
+
+/// The caller no longer wants the running job.
+pub fn cancel(mut w: World) {
+    if !(w.pool.workers[0].state is .Busy) { return }
+    let t = w.pool.workers[0].ticket
+    w.pool.cancel(mut (), t)
+    w.cancelled.push(t)
+    tidy(mut w)
+}
+
+/// How many results job `t` has.
+fn results(w: World, t: u64) -> u64 {
+    let n: u64 = 0
+    for f in w.pool.finished { if f.ticket == t { n += 1 } }
+    n
+}
+
+/// A job never ends twice.
+pub fn one_result_per_job(w: World) -> bool { results(w, 1) <= 1 && results(w, 2) <= 1 }
+
+/// A cancelled job never reports a result.
+pub fn cancelled_is_silent(w: World) -> bool { !w.cancelled.any({ t => results(w, t) > 0 }) }

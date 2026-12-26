@@ -1,0 +1,79 @@
+/// A hand-written model of the loop in `many`, pkg/app/cli_many.blood, with three URLs and two
+/// workers. It does not run that file. The worker pool is reduced to what the loop looks at.
+namespace many_model
+
+/// What happens when this pass tries to start workers.
+pub enum Spawn { Works, Fails, BacksOff }
+/// One worker. `t` is the number of the page it loads, from 1.
+pub enum Slot { Empty, Starting, Idle, Busy { t: u64 } }
+type W = u64 where self < 2
+
+pub struct Run {
+    slots: Vec<Slot>
+    /// `stats.spawn_failed`. Only 3 or more matters.
+    spawn_failed: u64 = 0
+    /// Pages handed to a worker.
+    next: u64 = 0
+    /// Pages printed, in order.
+    done: u64 = 0
+    /// Pages that have a result and wait to be printed.
+    finished: Vec<u64> = []
+    /// The loop has returned with "couldn't start page workers".
+    gave_up: bool = false
+}
+
+pub fn init() -> Run { Run { slots: [.Empty, .Empty] } }
+
+fn empty(r: Run) -> bool { r.slots.all({ s => s is .Empty }) }
+
+/// One pass of the loop.
+pub fn pass(mut r: Run, spawn: Spawn) {
+    if r.gave_up || r.done == 3 { return }
+    // Start workers in the empty slots. The first failure ends the attempt.
+    for i in 0..2 {
+        if !(r.slots[i] is .Empty) || spawn is .BacksOff { continue }
+        if spawn is .Fails {
+            r.spawn_failed = std.num.min(3, r.spawn_failed + 1)
+            break
+        }
+        r.slots[i] = .Starting
+    }
+    // Hand out pages, at most two ahead of the last one printed.
+    while r.next < 3 && r.next < r.done + 2 {
+        let .Some(i) = r.slots.find_index({ s => s is .Idle }) else { break }
+        r.next += 1
+        r.slots[i] = .Busy(r.next)
+    }
+    // Give up. As in the original, this comes before the look at finished pages.
+    if r.spawn_failed >= 3 && empty(r) {
+        r.gave_up = true
+        return
+    }
+    // Print the next page if it has a result.
+    if r.finished.find_index({ t => t == r.done + 1 }) is .Some(i) {
+        let _ = r.finished.swap_remove(i) ?? 0
+        r.done += 1
+    }
+}
+
+/// A new worker reports that it is ready.
+pub fn says_hello(mut r: Run, i: W) { if r.slots[i] is .Starting { r.slots[i] = .Idle } }
+
+/// A worker sends its page and is ready for another.
+pub fn answers(mut r: Run, i: W) {
+    if r.slots[i] is .Busy(t) {
+        r.finished.push(t)
+        r.slots[i] = .Idle
+    }
+}
+
+/// A crash, a timeout or the memory limit: the job gets a result and the worker is gone.
+pub fn page_kills_worker(mut r: Run, i: W) {
+    if r.slots[i] is .Busy(t) {
+        r.finished.push(t)
+        r.slots[i] = .Empty
+    }
+}
+
+/// When the loop gives up, no page with a result is left unprinted.
+pub fn no_result_is_thrown_away(r: Run) -> bool { !r.gave_up || r.finished.is_empty() }

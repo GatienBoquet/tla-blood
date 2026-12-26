@@ -1,0 +1,30 @@
+/// The real `Lookup.take` of pkg/netio/dns.blood. A resolver answers both questions, for IPv4 and
+/// IPv6 addresses, with the TC flag and no address: "my answer didn't fit, ask again over TCP".
+namespace net
+
+/// 0 is the IPv4 question and 1 the IPv6 question.
+type Which = u64 where self < 2
+
+pub struct World {
+    l: Lookup
+    /// What the lookup decided, once it stopped waiting.
+    end: Option<LookupState> = .None
+    /// A truncated answer has arrived.
+    cut: bool = false
+}
+
+pub fn init() -> World { World { l: Lookup { host: "h", names: ["h"], gen: 0, ids: [1, 2] } } }
+
+/// The truncated answer to one question arrives.
+pub fn truncated(mut w: World, which: Which) {
+    if w.end.is_some() || w.l.got[which] { return }
+    w.cut = true
+    // A bare header: the question's id, then the flags "response" and "truncated".
+    let m: Vec<u8> = [0, 1, 0x82, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if which == 1 { m[1] = 2 }
+    let s = w.l.take(m, 0)
+    if !(s is .Waiting) { w.end = .Some(s) }
+}
+
+/// "Done" without an address tells the caller that the name has none. A truncated answer doesn't say that.
+pub fn truncated_is_not_an_answer(w: World) -> bool { !(w.cut && w.end is .Some(.Done) && w.l.addrs.is_empty()) }

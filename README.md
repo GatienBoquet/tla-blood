@@ -73,6 +73,10 @@ A pass is only as good as these answers.
 
 Exit status: 0 pass, 1 could not finish, 11 deadlock, 12 a rule broke or the code trapped.
 
+## Case study
+
+[`examples/blood-browser`](examples/blood-browser/README.md) checks parts of [Blood Browser](https://github.com/context-dot-dev/blood-browser), an independent project, with five models. Four of them end in a bug, and the request queue passes. A script downloads the code at a fixed commit and runs them all.
+
 ## Limits
 
 This is version 0.2, and Blood itself is pre-alpha.

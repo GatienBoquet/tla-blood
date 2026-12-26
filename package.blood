@@ -2,4 +2,12 @@ Package {
     name: "tla_blood"
     version: "0.2.0"
     entry: "tla_blood.main"
+    // These need code from another project. See examples/blood-browser/run.sh.
+    unloaded: [
+        "examples/blood-browser/bytes.blood"
+        "examples/blood-browser/chunks_model.blood"
+        "examples/blood-browser/dns_model.blood"
+        "examples/blood-browser/pool_model.blood"
+        "examples/blood-browser/queue_model.blood"
+    ]
 }

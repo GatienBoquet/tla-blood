@@ -1,0 +1,8 @@
+/// The two std.bytes readers that the DNS code uses, because TLA-blood doesn't load Blood's own std.
+namespace std.bytes
+
+pub fn load_u16_be(m: [u8], at: u64) -> u16 { (m[at].to_u16() << 8) | m[at + 1].to_u16() }
+
+pub fn load_u32_be(m: [u8], at: u64) -> u32 {
+    (load_u16_be(m, at).to_u32() << 16) | load_u16_be(m, at + 2).to_u32()
+}

@@ -1,0 +1,39 @@
+/// The real request queue of pkg/app/serve.blood: `enqueue` and `unlink` on three clients.
+///
+/// The queue is a linked list threaded through the clients. Clients join at the back and can leave
+/// from any place. The rest of the server is left empty, because these two functions don't use it.
+namespace app
+
+type Slot = u64 where self < 3
+
+// tla-any std.perf.now_ns = 0
+
+pub fn init() -> Server {
+    let cs: Vec<Client> = []
+    for _ in 0..3 { cs.push(empty_client()) }
+    Server { cfg: (), pool: (), poller: (), clients: cs, scratch: [] }
+}
+
+/// Client `i` has sent a whole request and joins the queue.
+pub fn add(mut s: Server, i: Slot) { if s.clients[i].phase is .Reading { enqueue(mut s, i) } }
+
+/// Client `i` leaves the queue, wherever it is in it.
+pub fn remove(mut s: Server, i: Slot) {
+    if !(s.clients[i].phase is .Queued) { return }
+    unlink(mut s, i)
+    s.clients[i].phase = .Reading
+}
+
+/// Walking from the front meets every queued client once, and ends at the back.
+pub fn list_is_sound(s: Server) -> bool {
+    let n: u64 = 0
+    let at = s.front
+    let before = UNLINKED
+    while at != UNLINKED && n <= 3 {
+        if s.clients[at].older != before || !(s.clients[at].phase is .Queued) { return false }
+        before = at
+        at = s.clients[at].newer
+        n += 1
+    }
+    n == s.queued && s.back == before
+}

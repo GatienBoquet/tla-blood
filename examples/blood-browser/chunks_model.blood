@@ -1,0 +1,29 @@
+/// The real `Chunks.feed` of pkg/netio/h1.blood, given one well-formed chunk after another.
+///
+/// `Chunks.trailer` counts the bytes of chunk extensions and trailers, and the reader refuses the
+/// response above 65,536. These chunks have neither, so nothing should add up.
+namespace net
+
+pub struct World {
+    c: Chunks
+    /// The reader refused a chunk.
+    bad: bool = false
+    /// Chunks read so far, at most 3.
+    fed: u64 = 0
+}
+
+pub fn init() -> World { World { c: Chunks {} } }
+
+/// The one-byte chunk "x" arrives.
+pub fn chunk(mut w: World) {
+    if w.bad || w.fed == 3 { return }
+    let out: Vec<u8> = []
+    let _ = w.c.feed(b"1\r\nx\r\n", mut out) catch { BadHead { .. } => {
+        w.bad = true
+        0
+    } }
+    w.fed += 1
+}
+
+/// Between two chunks, the count is what it was before the first.
+pub fn nothing_adds_up(w: World) -> bool { w.c.trailer == 0 }
