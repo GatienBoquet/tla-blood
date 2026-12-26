@@ -25,21 +25,21 @@ test "no note without a doubt" {
     assert !varies("os.f = 7 | 8", "os.f(s.n)")
 }
 
-test "reading the arguments changes nothing" {
+test "the arguments of an outside call run once" {
     // Arguments that trap or that can't be run: no fault, and the others still count.
     assert !varies("os.f = 7", "os.f(s.n - 5)")
     assert !varies("os.f = 7", "os.f(s.xs[s.n])")
     assert !varies("os.f = 7", "os.f(os.other(s.n))")
     assert varies("os.f = 7", "os.f(os.other(1), s.n)")
-    // An argument with an effect isn't run.
-    let out = report_of("// tla-any os.f = 7\npub fn go(mut s: S) { if s.n < 2 { let _ = os.f(s.xs.push(1), s.n)\n s.n += 1 } }\npub fn ok(s: S) -> bool { s.xs.is_empty() }")
+    // An argument with an effect is run once, as in Blood: the rule sees it.
+    let out = report_of("// tla-any os.f = 7\npub fn go(mut s: S) { if s.n < 2 { let _ = os.f(s.xs.push(1), s.n)\n s.n += 1 } }\npub fn ok(s: S) -> bool { s.xs.len() == s.n }")
     assert out.contains("PASS  3 states") && out.contains("os.f was called with different")
-    // Nor is a function of the program, even one with the name of a harmless method.
-    let q = "fn S.len(mut s: S) -> u64 { s.xs.push(1)\n s.n }\n// tla-any os.f = 7\npub fn go(mut s: S) { if s.n < 2 { let _ = os.f(s.len())\n s.n += 1 } }\npub fn ok(s: S) -> bool { s.xs.is_empty() }"
-    assert !report_of(q).contains("FAIL  ok")
-    // The answers of an outside call inside an argument aren't explored.
+    // So is a function of the program, even one with the name of a harmless method.
+    let q = "fn S.len(mut s: S) -> u64 { s.xs.push(1)\n s.n }\n// tla-any os.f = 7\npub fn go(mut s: S) { if s.n < 2 { let _ = os.f(s.len())\n s.n += 1 } }\npub fn ok(s: S) -> bool { s.xs.len() == s.n }"
+    assert report_of(q).contains("PASS  3 states")
+    // The answers of an outside call inside an argument are explored.
     let inner = report_of("// tla-any os.f = 7\n// tla-any os.g = 1 | 2\npub fn go(mut s: S) { if s.n < 2 { let _ = os.f(os.g, s.n)\n s.n += 1 } }")
-    assert inner.contains("PASS  3 states, 2 steps") && inner.contains("tla-any os.g was never called")
+    assert inner.contains("PASS  3 states, 4 steps") && !inner.contains("tla-any os.g was never called")
 }
 
 test "an answer that nothing asks for is told" {

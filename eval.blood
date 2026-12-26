@@ -34,6 +34,8 @@ pub struct M {
     pub picks: Vec<u64> = []
     pub counts: Vec<u64> = []
     pub told: Vec<str> = []
+    /// What the report must say about outside calls. A reset keeps it.
+    pub notes: Set<str>
     asked: u64 = 0
     /// What the outside calls of the whole search looked like, for the notes.
     pub heard: Vec<Heard> = []
@@ -41,7 +43,7 @@ pub struct M {
     peeking: bool = false
 }
 
-pub fn M.new() -> M { M { val: unit() } }
+pub fn M.new() -> M { M { val: unit(), notes: Set.new() } }
 
 pub fn M.reset(mut m: M) {
     m.scopes.clear()
@@ -87,11 +89,21 @@ priv fn M.lookup(m: M, env: u64, name: str) -> Option<(u64, u64)> {
 
 /// Finds the definition a name means inside namespace `ns`.
 pub fn resolve(g: Prog, ns: str, name: str) -> Option<u64> {
+    // A definition that can't be read still hides others of its name.
+    if is_broken(g, ns, name) { return .None }
     if ns != "" {
         if g.defs.lookup("$ns.$name") is .Some(d) { return .Some(d) }
     }
     if g.defs.lookup(name) is .Some(d) { return .Some(d) }
     g.defs.lookup("std.$name")
+}
+
+priv fn is_broken(g: Prog, ns: str, name: str) -> bool {
+    if ns != "" {
+        if g.broken.contains("$ns.$name") { return true }
+        if g.defs.contains("$ns.$name") { return false }
+    }
+    g.broken.contains(name)
 }
 
 priv fn why_missing(g: Prog, ns: str, name: str, line: u64) -> Fault {
@@ -128,6 +140,7 @@ pub fn typed(g: Prog, move v: V, t: u64) -> V {
     }
     if v.k == VK.Vec && (last_of(name) == "Set" || last_of(name) == "Map" || last_of(name) == "OrderedMap") && v.kids.len() == 0 {
         v.k = if last_of(name) == "Set" { VK.Set } else { VK.Map }
+        if last_of(name) == "OrderedMap" { v.s = "OrderedMap" }
         return v
     }
     let elem: u64 = if last_of(name) == "Bytes" { 0 } else if kids.len() > 0 { kids[kids.len() - 1] } else { 0 }
@@ -290,10 +303,27 @@ fn order(a: V, b: V) -> i64 {
     if a.kids.len() < b.kids.len() { -1 } else if a.kids.len() == b.kids.len() { 0 } else { 1 }
 }
 
+/// Stops when comparing `v` would need an `impl` of `Eq`, `Ord` or `Hash`, which isn't read.
+fn no_custom(g: Prog, v: V, line: u64) fails { Fault } {
+    if g.custom.len() == 0 { return }
+    let own = v.k == VK.Rec && g.custom.contains(last_of(v.s))
+    if v.k == VK.Case {
+        for full in g.defs.keys_view() {
+            let d = g.defs.lookup(full) ?? 0
+            if g.nodes[d].k != K.Enum || !g.custom.contains(last_of(full)) { continue }
+            for c in g.nodes[d].kids { if g.nodes[c].s == v.s { own = true } }
+        }
+    }
+    if own { fail unsupported(line, "comparing ${show(g, v)}, whose type has its own `impl`, is not supported") }
+    for x in v.ks { no_custom(g, x, line)? }
+    for x in v.kids { no_custom(g, x, line)? }
+}
+
 priv fn binop(g: Prog, op: str, a: V, b: V, line: u64) -> V fails { Fault } {
     if op == "==" || op == "!=" {
         if a.k != b.k { fail unsupported(line, "comparing ${show(g, a)} with ${show(g, b)}") }
-        return boolean(same(a, b) == (op == "=="))
+        no_custom(g, a, line)?
+        return boolean(equal(a, b) == (op == "=="))
     }
     if op == "++" {
         let s = plain(g, a, line)?
@@ -302,6 +332,7 @@ priv fn binop(g: Prog, op: str, a: V, b: V, line: u64) -> V fails { Fault } {
     }
     if op == "<" || op == "<=" || op == ">" || op == ">=" {
         if a.k != b.k || a.k == VK.Case || a.k == VK.Rec { fail unsupported(line, "`$op` on ${show(g, a)}") }
+        no_custom(g, a, line)?
         let o = order(a, b)
         return boolean(if op == "<" { o < 0 } else if op == "<=" { o <= 0 } else if op == ">" { o > 0 } else { o >= 0 })
     }
@@ -546,7 +577,27 @@ priv fn call_def(g: Prog, mut m: M, d: u64, first: Option<(V, Option<Place>)>, l
 }
 
 /// An outside call with `tla-any` answers: each answer is explored in its own run.
-priv fn outside(g: Prog, mut m: M, name: str, list: u64) -> V fails { Fault } {
+priv fn outside(g: Prog, mut m: M, name: str, list: u64, given: Vec<u64>, up: u64) -> V fails { Fault } {
+    // The arguments run first: they can trap, or change the state.
+    for q in given {
+        let deep = m.scopes.len()
+        let inside = m.ns.clone()
+        let got = try m.arg(g, q, up)
+        if got is .Err(e) {
+            // The answer doesn't depend on an argument, so one that can't be run is only worth a note.
+            if e.why != Why.Unsupported { fail Fault { why: e.why, msg: e.msg.clone() } }
+            m.shut(deep)
+            m.ns = move inside
+            m.notes.insert("an argument of `$name` could not be run, so a trap in it would be missed: ${e.msg}")
+            continue
+        }
+        let v = match got {
+            .Ok(x) => x.0.clone()
+            .Err(_) => unit()
+        }
+        if g.nodes[q].k == K.Mut && v.k != VK.Unit { m.notes.insert("`$name` changes none of its `mut` arguments in this run") }
+        if v.k == VK.Fn { m.notes.insert("`$name` never calls the function it is given in this run") }
+    }
     let kids = g.nodes[list].kids.clone()
     let i = m.asked
     m.asked += 1
@@ -554,7 +605,9 @@ priv fn outside(g: Prog, mut m: M, name: str, list: u64) -> V fails { Fault } {
     m.counts.push(kids.len())
     let pick = kids[m.picks[i]]
     let env = m.open(NO_SCOPE)
+    let was = std.mem.replace(mut m.ns, g.nodes[list].ns.clone())
     let got: Result<V, Fault> = try eval(g, mut m, pick, env)
+    m.ns = move was
     m.shut(env)
     if kids.len() > 1 {
         let text = match got {
@@ -931,8 +984,9 @@ priv fn root_of(s: str) -> str from {} {
 priv fn global(g: Prog, mut m: M, name: str, line: u64) -> V fails { Fault } {
     if g.any.lookup(name) is .Some(q) {
         m.hear(g, name, q, [], NO_SCOPE)
-        return outside(g, mut m, name, q)?
+        return outside(g, mut m, name, q, [], NO_SCOPE)?
     }
+    if is_broken(g, m.ns, name) { fail why_missing(g, m.ns, name, line) }
     if resolve(g, m.ns, name) is .Some(d) {
         if g.nodes[d].k == K.Const { return constant(g, mut m, d)? }
         if g.nodes[d].k == K.Fn { return V { k: .Fn, n: d, t: NO_SCOPE } }
@@ -997,8 +1051,9 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     if name != "" && !local {
         if g.any.lookup(name) is .Some(q) {
             m.hear(g, name, q, kids, env)
-            return outside(g, mut m, name, q)?
+            return outside(g, mut m, name, q, kids, env)?
         }
+        if is_broken(g, m.ns, name) { fail why_missing(g, m.ns, name, line) }
         if resolve(g, m.ns, name) is .Some(d) {
             if g.nodes[d].k == K.Fn { return call_def(g, mut m, d, .None, kids, env)? }
             if g.nodes[d].k == K.Refined {
@@ -1022,7 +1077,7 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     if g.nodes[a].k == K.Member {
         let (recv, at) = m.arg(g, g.nodes[a].a, env)?
         let f = g.nodes[a].s.clone()
-        if companion(g, recv, f) is .Some(d) { return call_def(g, mut m, d, .Some((recv, at)), kids, env)? }
+        if companion(g, recv, f, line)? is .Some(d) { return call_def(g, mut m, d, .Some((recv, at)), kids, env)? }
         let args: Vec<V> = []
         for k in kids {
             let (v, _) = m.arg(g, k, env)?
@@ -1062,30 +1117,52 @@ priv fn is_variant(g: Prog, ns: str, name: str) -> bool {
 }
 
 /// The function `Type.f` for the type of `v`.
-priv fn companion(g: Prog, v: V, f: str) -> Option<u64> {
-    if v.k == VK.Rec { return g.defs.lookup("${v.s}.$f") }
+priv fn companion(g: Prog, v: V, f: str, line: u64) -> Option<u64> fails { Fault } {
+    if v.k == VK.Rec {
+        if g.broken.contains("${v.s}.$f") { fail why_missing(g, "", "${v.s}.$f", line) }
+        return g.defs.lookup("${v.s}.$f")
+    }
     if v.k != VK.Case { return .None }
-    for full in g.defs.keys_view() {
+    let hit: Option<u64> = .None
+    let names: Vec<str> = g.defs.keys()
+    for full in g.broken.keys_view() { if !g.defs.contains(full) { names.push(full.clone()) } }
+    for full in names {
         if !full.ends_with(".$f") { continue }
         let owner = full[..full.len() - f.len() - 1].clone()
         let d = g.defs.lookup(owner) ?? 0
         if g.nodes[d].k != K.Enum { continue }
-        for c in g.nodes[d].kids { if g.nodes[c].s == v.s { return g.defs.lookup(full) } }
+        for c in g.nodes[d].kids { if g.nodes[c].s == v.s {
+            if g.broken.contains(full) { fail why_missing(g, "", full, line) }
+            if hit is .Some(_) { fail unsupported(line, "`.$f` on `.${v.s}` could be a method of two enums: write the enum's name") }
+            hit = .Some(g.defs.lookup(full) ?? 0)
+        } }
     }
-    .None
+    hit
 }
 
 /// Whether `v` keeps the rule of the refined type at `d`.
 pub fn refined(g: Prog, mut m: M, d: u64, v: V) -> bool fails { Fault } {
+    let c = g.nodes[d].c
+    if resolve(g, g.nodes[c].ns, g.nodes[c].s) is .Some(up) {
+        if g.nodes[up].k == K.Refined && !refined(g, mut m, up, v)? { return false }
+    }
     if g.nodes[d].a == 0 { return true }
+    // The rule's names belong to the namespace of the type.
+    let was = std.mem.replace(mut m.ns, g.nodes[d].ns.clone())
     let env = m.open(NO_SCOPE)
-    m.define(env, "self", typed(g, v.clone(), g.nodes[d].c))
+    m.define(env, "self", typed(g, v.clone(), c))
     let ok = truth(g, mut m, g.nodes[d].a, env)?
     m.shut(env)
+    m.ns = move was
     ok
 }
 
 fn write_home(g: Prog, mut m: M, p: Place, move v: V) { write_at(g, mut m, p, move v) }
 
-/// Names are looked up from inside `ns` from now on.
-pub fn M.enter(mut m: M, ns: str) { m.ns = ns.clone() }
+/// The value of an expression that uses no variable, inside `ns`.
+pub fn fixed(g: Prog, n: u64, ns: str) -> V fails { Fault } {
+    let m = M.new()
+    m.ns = ns.clone()
+    let env = m.open(NO_SCOPE)
+    eval(g, mut m, n, env)?
+}

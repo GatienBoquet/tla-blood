@@ -18,7 +18,7 @@ fn static_call(g: Prog, mut m: M, name: str, args: Vec<V>, home: Option<Place>, 
     if f == "new" || f == "with_capacity" || f == "new_linear" {
         if owner == "Vec" || owner == "Bytes" { return .Some(list([])) }
         if owner == "Set" { return .Some(V { k: .Set }) }
-        if owner == "Map" || owner == "OrderedMap" { return .Some(V { k: .Map }) }
+        if owner == "Map" || owner == "OrderedMap" { return .Some(V { k: .Map, s: if owner == "Map" { "" } else { owner.clone() } }) }
         if owner == "Box" && args.len() == 1 { return .Some(args[0].clone()) }
     }
     if (owner == "Vec" && f == "filled" && args.len() == 2) || (owner == "Bytes" && f == "zeroed" && args.len() == 1) {
@@ -33,7 +33,7 @@ fn static_call(g: Prog, mut m: M, name: str, args: Vec<V>, home: Option<Place>, 
     if part == "mem" && (f == "take" || f == "replace") {
         let .Some(p) = home else { fail unsupported(line, "`$name` needs a variable") }
         let old = args[0].clone()
-        let new = if args.len() > 1 { args[1].clone() } else if old.k == VK.Case { none() } else { V { k: old.k, s: if old.k == VK.Int { old.s.clone() } else { "" } } }
+        let new = if args.len() > 1 { args[1].clone() } else if old.k == VK.Case { none() } else { V { k: old.k, s: if old.k == VK.Int || old.k == VK.Map { old.s.clone() } else { "" } } }
         if old.k == VK.Rec && args.len() < 2 { fail unsupported(line, "`std.mem.take` of a struct is not supported") }
         write_home(g, mut m, p, move new)
         return .Some(old)
@@ -67,7 +67,11 @@ fn method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64) -> V fa
     if args.len() == 0 {
         for w in "clone to_owned view_of as_str move view get_ref to_vec share items_view as_view".split(" ") { if w == f { return me.clone() } }
     }
-    if f == "eq" && args.len() == 1 && args[0].k == me.k { return boolean(same(me, args[0])) }
+    for w in "eq cmp contains sort insert remove shift_remove lookup get get_view get_cloned".split(" ") {
+        if w == f { no_custom(g, me, line)? }
+        if w == f && args.len() > 0 { no_custom(g, args[0], line)? }
+    }
+    if f == "eq" && args.len() == 1 && args[0].k == me.k { return boolean(equal(me, args[0])) }
     match me.k {
         .Int => int_method(mut m, me, f, args, line)?
         .Str => str_method(g, mut m, mut me, f, args, line)?

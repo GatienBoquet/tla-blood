@@ -47,7 +47,7 @@ priv fn replaced(g: Prog, ns: str, name: str) -> u64 {
 /// A second machine reads them. It borrows the variables, and `peeking` keeps it from changing them.
 priv fn M.peek_args(mut m: M, g: Prog, list: Vec<u64>, env: u64) -> Option<Vec<Option<V>>> {
     let top = m.scopes.len()
-    let p = M { val: unit(), depth: m.depth, ns: m.ns.clone(), peeking: true, scopes: std.mem.take(mut m.scopes) }
+    let p = M { val: unit(), notes: Set.new(), depth: m.depth, ns: m.ns.clone(), peeking: true, scopes: std.mem.take(mut m.scopes) }
     let out: Vec<Option<V>> = []
     let reached = true
     for n in list {

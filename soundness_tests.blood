@@ -1,0 +1,90 @@
+namespace tla_blood
+
+// Each test here once was a false PASS, or guards against one.
+
+test "a refined type loses none of its values" {
+    let go = "pub fn go(mut s: S, d: D) { s.n = 1\n assert d != "
+    assert status("type D = i64 where self > -3 && self < 3\n${go}-2 }") == 12
+    assert status("type D = u64 where self >= 1000 && self < 1003\n${go}1002 }") == 12
+    assert status("type D = u64 where self < 2 || self == 500\n${go}500 }") == 12
+    assert status("const TOP: u64 = 2000\ntype D = u64 where self > TOP - 3 && self <= TOP && self % 2 == 0\n${go}1998 }") == 12
+    assert status("type D = i8 where !(self >= -120 && 125 >= self)\n${go}-128 }") == 12
+    assert status("type D = u64 where self == 18446744073709551615\n${go}18446744073709551615 }") == 12
+    assert says("type D = u64 where self < 5\ntype E = D where self > 2\npub fn go(mut s: S, e: E) { s.n = e }", "go (2)")
+}
+
+test "a type whose values can't be listed stops the run" {
+    assert status("type D = u64 where self % 500 == 499\npub fn go(mut s: S, d: D) { s.n = d }") == 1
+    assert status("type D = str where self.len() > 3\npub fn go(mut s: S, d: D) { s.n = 9 }") == 1
+    assert status("pub fn go(mut s: S, m: Map<u64, u64>) { s.n = 9 }") == 1
+    assert status("pub fn go<T>(mut s: S, x: T) { s.n = 9 }") == 1
+}
+
+test "an array parameter has its full length" {
+    assert status("pub fn go(mut s: S, a: [bool; 3]) { assert !a[2] }") == 12
+}
+
+test "a run without a start is not a pass" {
+    let r = check([("t.blood", "namespace t\npub enum No {}\npub struct S { n: u64 }\npub fn init(x: No) -> S { S { n: 0 } }\npub fn ok(s: S) -> bool { false }")], Config {})
+    assert r.status == 1
+    assert says("namespace u\npub fn init() -> t.S { t.S { n: 5 } }", "two starts")
+}
+
+test "actions are found however the state is written" {
+    let low = "pub fn low(s: S) -> bool { s.n < 2 }"
+    assert status("pub fn go(mut s: t.S) { s.n = 9 }\n$low") == 12
+    assert says("pub fn go(who: u64, mut s: S) { s.n = 9 }\n$low", "must be its first parameter")
+}
+
+test "the report names what it doesn't run" {
+    assert says("fn go(mut s: S) { s.n = 9 }\npub fn ok(s: S, k: bool) -> bool { k }\npub fn low(s: S) -> bool { true }", "not run     go (not `pub`), ok (a rule takes only the state)")
+    assert says("impl Show for S { fn show(s: S) -> str { \"\" } }\npub fn low(s: S) -> bool { true }", "note: `impl` on line 4 was not read")
+    assert says("// tla-any os.fill = 0\npub fn go(mut s: S) { s.n = os.fill(mut s.xs) }", "note: `os.fill` changes none of its `mut` arguments")
+}
+
+test "a rule that fails is broken" {
+    assert says("pub struct E {}\npub fn ok(s: S) -> bool fails { E } { fail E {} }", "ok() fails with E")
+}
+
+test "every definition of the model must be read" {
+    let bad = "pub fn bad(mut s: S) { s.n = 1 as u64 }\n"
+    let ok = "pub fn ok(s: S) -> bool { true }\n"
+    assert status("${ok}namespace u\npub fn bad(mut s: t.S) { s.n = 1 as u64 }") == 1
+    assert check([("t.blood", "pub struct S { n: u64 = 0 }\npub fn init() -> S { S {} }\n$bad$ok")], Config {}).status == 1
+    assert status("pub inline fn go(mut s: S) { s.n = 9 }\n$ok") == 1
+    assert status("@budget(max_steps: 1)\npub fn go(mut s: S) { s.n = 1 }\n$ok") == 1
+}
+
+test "a name defined twice is never guessed" {
+    let low = "pub fn low(s: S) -> bool { s.n < 2 }"
+    assert says("fn v() -> u64 { 9 }\nfn v() -> u64 { 0 }\npub fn go(mut s: S) { s.n = v() }\n$low", "defined twice")
+    assert says("// tla-any os.v = 9\n// tla-any os.v = 0\npub fn go(mut s: S) { s.n = os.v() }\n$low", "two tla-any lines")
+    assert status("enum X { A, B }\nenum Y { A, C }\nfn X.f(x: X) -> u64 { 0 }\nfn Y.f(y: Y) -> u64 { 9 }\npub fn go(mut s: S) { let y: Y = .A\n s.n = y.f() }\n$low") == 1
+}
+
+test "a broken method doesn't fall back to a built-in one" {
+    let lib = "namespace lib\npub enum E { A, B }\npub fn E.is_some(e: E) -> bool { true as bool }\n"
+    let r = check([("lib.blood", lib), ("t.blood", "${HEAD}pub fn ok(s: S) -> bool { let e: lib.E = .A\n !e.is_some() }")], Config {})
+    assert r.status == 1 && r.text.contains("`lib.E.is_some` could not be read")
+}
+
+test "an outside call runs its arguments, and its answers belong to the model" {
+    assert says("// tla-any os.v = 0 | 1\npub fn go(mut s: S) { s.n = os.v(s.xs[4]) }", "bounds_check")
+    assert status("//tla-any os.v = 1\npub fn ok(s: S) -> bool { true }") == 1
+    let lib = "namespace lib\nconst LIMIT: u64 = 0\npub fn get() -> u64 { os.v() }\n"
+    let model = "${HEAD}const LIMIT: u64 = 9\n// tla-any os.v = LIMIT\npub fn go(mut s: S) { s.n = lib.get() }\npub fn ok(s: S) -> bool { s.n < 9 }"
+    assert check([("lib.blood", lib), ("t.blood", model)], Config {}).status == 12
+}
+
+test "equality follows Blood" {
+    let fill = "a.insert(1)\n a.insert(2)\n b.insert(2)\n b.insert(1)\n"
+    assert holds("let a: Set<u64> = Set.new()\n let b: Set<u64> = Set.new()\n $fill a == b")
+    assert holds("let a: Map<u64, u64> = Map.new()\n let b: Map<u64, u64> = Map.new()\n a.insert(1, 1)\n a.insert(2, 5)\n b.insert(2, 5)\n b.insert(1, 1)\n a == b")
+    assert holds("let a: std.OrderedMap<u64, u64> = std.OrderedMap.new()\n let b: std.OrderedMap<u64, u64> = std.OrderedMap.new()\n a.insert(1, 1)\n a.insert(2, 5)\n b.insert(2, 5)\n b.insert(1, 1)\n a != b")
+    assert status("struct P { a: u64, b: u64 }\nimpl Eq for P { fn eq(x: P, y: P) -> bool { x.a == y.a } }\npub fn ok(s: S) -> bool { P { a: 1, b: 1 } != P { a: 1, b: 2 } }") == 1
+}
+
+test "states that differ only in the order of a set are both explored" {
+    let src = "namespace t\npub struct S { a: Set<u64>, n: u64 = 0 }\ntype I = u64 where self < 2\npub fn init() -> S { S { a: Set.new() } }\npub fn add(mut s: S, i: I) { s.a.insert(i) }\npub fn see(mut s: S) { if s.a.len() == 2 { s.n = s.a.items()[0] } }\npub fn ok(s: S) -> bool { s.n != 1 }"
+    assert check([("t.blood", src)], Config {}).status == 12
+}
