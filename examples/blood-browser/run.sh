@@ -44,6 +44,11 @@ for file in app/pool app/pool_payload app/serve app/serve_pressure netio/h1 neti
     fetch "pkg/$file.blood"
 done
 
+# A read buffer of 8 bytes instead of 262144 keeps the pool's states small. This is the only change to the code.
+sed 's/let want:u64 = 262144$/let want:u64 = 8/' "$tmp/pool.blood" > "$tmp/small"
+if cmp -s "$tmp/small" "$tmp/pool.blood"; then echo "can't find the read size in pool.blood" >&2; exit 1; fi
+mv "$tmp/small" "$tmp/pool.blood"
+
 bad=0
 
 # check NAME STATUS RULE FILE...

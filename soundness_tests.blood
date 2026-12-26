@@ -59,7 +59,7 @@ test "a name defined twice is never guessed" {
     let low = "pub fn low(s: S) -> bool { s.n < 2 }"
     assert says("fn v() -> u64 { 9 }\nfn v() -> u64 { 0 }\npub fn go(mut s: S) { s.n = v() }\n$low", "defined twice")
     assert says("// tla-any os.v = 9\n// tla-any os.v = 0\npub fn go(mut s: S) { s.n = os.v() }\n$low", "two tla-any lines")
-    assert status("enum X { A, B }\nenum Y { A, C }\nfn X.f(x: X) -> u64 { 0 }\nfn Y.f(y: Y) -> u64 { 9 }\npub fn go(mut s: S) { let y: Y = .A\n s.n = y.f() }\n$low") == 1
+    assert status("enum X { A, B }\nenum Y { A, C }\nfn X.f(x: X) -> u64 { 0 }\nfn Y.f(y: Y) -> u64 { 9 }\npub fn go(mut s: S) { let y: Y = .A\n s.n = y.f() }\n$low") == 12
 }
 
 test "a broken method doesn't fall back to a built-in one" {
@@ -90,7 +90,7 @@ test "states that differ only in the order of a set are both explored" {
 }
 
 test "integers without a type follow the type they meet" {
-    for body in ["let x: u64 = 0 - 1", "s.n = 1 - 2", "let x: u8 = (200 + 100) - 100", "let x: Vec<u64> = [0 - 1]"] {
+    for body in ["let x: u64 = 0 - 1", "s.n = 1 - 2", "let x: u8 = (200 + 100) - 100", "let x: Vec<u64> = [0 - 1]", "let i = 0\n let v: Vec<u8> = [i]\n i -= 1", "let x: i32 = 1 << 31"] {
         assert status("pub fn go(mut s: S) { $body\n s.n = 1 }") == 1
     }
     for body in ["let x: u8 = 200 + 100", "let x: u8 = 200\n x = 200 + 100", "let x: u8 = 1\n assert x < 200 + 100", "let x: u32 = 1024 * 1024 * 1024 * 4"] {

@@ -177,8 +177,8 @@ priv fn scan(mut l: Lexer, to: u64) fails { Fault } {
 priv fn number_tok(mut l: Lexer) fails { Fault } {
     let v: u64 = 0
     let base: u64 = 10
-    if peek(l, 0) == '0' && (peek(l, 1) == 'x' || peek(l, 1) == 'b') {
-        base = if peek(l, 1) == 'x' { 16 } else { 2 }
+    if peek(l, 0) == '0' && (peek(l, 1) == 'x' || peek(l, 1) == 'b' || peek(l, 1) == 'o') {
+        base = if peek(l, 1) == 'x' { 16 } else if peek(l, 1) == 'o' { 8 } else { 2 }
         l.i += 2
     }
     while true {
@@ -199,6 +199,7 @@ priv fn number_tok(mut l: Lexer) fails { Fault } {
     let from = l.i
     while is_word(peek(l, 0)) { l.i += 1 }
     let suffix = cut(l, from, l.i)
+    if suffix != "" && !is_int(suffix) && !suffix.starts_with("f") { fail unsupported(l.line, "the number suffix `$suffix` is not supported") }
     if suffix.starts_with("f") { fail unsupported(l.line, "floating-point numbers are not supported") }
     put(mut l, .Int, suffix, v)
 }
@@ -227,6 +228,55 @@ priv fn char_at(mut l: Lexer) -> u8 fails { Fault } {
     fail unsupported(l.line, "this escape is not supported")
 }
 
+/// The `}` that closes the `{` at `from`. Braces inside quotes don't count.
+priv fn closing(l: Lexer, from: u64, to: u64) -> u64 {
+    let i = from + 1
+    while i < to && l.src.byte(i) != '}' {
+        let c = l.src.byte(i)
+        if c == '{' {
+            i = closing(l, i, to)
+        } else if c == '"' {
+            i += 1
+            while i < to && l.src.byte(i) != '"' {
+                if l.src.byte(i) == '\\' { i += 1 } else if l.src.byte(i) == '$' && i + 1 < to {
+                    if l.src.byte(i + 1) == '$' { i += 1 } else if l.src.byte(i + 1) == '{' { i = closing(l, i + 1, to) }
+                }
+                i += 1
+            }
+        } else if c == '\'' && i + 2 < to {
+            i += if l.src.byte(i + 1) == '\\' { 3 } else { 2 }
+        }
+        i += 1
+    }
+    i
+}
+
+/// Reads `\u{41}` as UTF-8.
+priv fn unicode_at(mut l: Lexer, mut text: std.bytes.Bytes) fails { Fault } {
+    l.i += 3
+    let v: u64 = 0
+    while peek(l, 0) != '}' {
+        let h = peek(l, 0)
+        let d: u64 = if is_digit(h) { (h - '0').to_u64() } else if h >= 'a' && h <= 'f' { (h - 'a').to_u64() + 10 } else if h >= 'A' && h <= 'F' { (h - 'A').to_u64() + 10 } else { 99 }
+        if d == 99 || v > 0x10ffff { fail unsupported(l.line, "this escape is not supported") }
+        v = v * 16 + d
+        l.i += 1
+    }
+    l.i += 1
+    if v < 0x80 {
+        text.push_byte(v.to_u8())
+        return
+    }
+    if v >= 0x10000 {
+        text.push_byte((0xf0 | (v >> 18)).to_u8())
+        text.push_byte((0x80 | ((v >> 12) & 63)).to_u8())
+    } else if v >= 0x800 {
+        text.push_byte((0xe0 | (v >> 12)).to_u8())
+    }
+    if v >= 0x800 { text.push_byte((0x80 | ((v >> 6) & 63)).to_u8()) } else { text.push_byte((0xc0 | (v >> 6)).to_u8()) }
+    text.push_byte((0x80 | (v & 63)).to_u8())
+}
+
 /// Reads a quoted literal. With `mix`, writes tokens: "a${b}" becomes ("a" ++ (b) ++ "").
 priv fn quoted(mut l: Lexer, to: u64, mix: bool) -> str fails { Fault } {
     l.i += 1
@@ -238,7 +288,7 @@ priv fn quoted(mut l: Lexer, to: u64, mix: bool) -> str fails { Fault } {
         if mix && c == '$' && d == '$' {
             text.push_byte('$')
             l.i += 2
-        } else if mix && c == '$' && (d == '{' || (is_word(d) && !is_digit(d))) {
+        } else if mix && c == '$' && (d == '{' || (is_word(d) && !is_digit(d) && d < 128)) {
             if parts == 0 { put(mut l, .Op, "(", 0) } else { put(mut l, .Op, "++", 0) }
             parts += 1
             put(mut l, .Str, text.to_str() ?? "", 0)
@@ -249,26 +299,22 @@ priv fn quoted(mut l: Lexer, to: u64, mix: bool) -> str fails { Fault } {
             let from = l.i
             let end = from
             if d == '{' {
-                let depth: u64 = 0
-                while end < to {
-                    if l.src.byte(end) == '{' { depth += 1 }
-                    if l.src.byte(end) == '}' {
-                        depth -= 1
-                        if depth == 0 { break }
-                    }
-                    end += 1
-                }
+                end = closing(l, from, to)
                 l.i = from + 1
                 scan(mut l, end)?
                 l.i = end + 1
             } else {
-                while is_word(peek(l, 0)) { l.i += 1 }
+                while is_word(peek(l, 0)) && peek(l, 0) < 128 { l.i += 1 }
                 let name = cut(l, from, l.i)
                 put(mut l, .Id, name, 0)
             }
             put(mut l, .Op, ")", 0)
         } else {
             if c == '\n' { fail unsupported(l.line, "this string never ends") }
+            if c == '\\' && d == 'u' && peek(l, 2) == '{' {
+                unicode_at(mut l, mut text)?
+                continue
+            }
             text.push_byte(char_at(mut l)?)
         }
     }

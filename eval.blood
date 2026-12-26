@@ -2,7 +2,7 @@ namespace tla_blood
 
 priv const MAX_STEPS: u64 = 1000000
 priv const MAX_DEPTH: u64 = 100
-priv const MAX_ITEMS: u64 = 100000
+priv const MAX_ITEMS: u64 = 100_000
 priv const NO_SCOPE: u64 = 0xffff_ffff
 
 priv struct Scope {
@@ -11,9 +11,9 @@ priv struct Scope {
     vals: Vec<V> = []
 }
 
-/// One step into a value: a field, an element, or a map's value.
+/// One step into a value: a field, an element, or a map's value. With `to`, the slice `i..to`.
 @derive(Copy)
-priv struct Step { i: u64 }
+priv struct Step { i: u64, to: u64 = 0, slice: bool = false }
 
 priv struct Place {
     scope: u64
@@ -41,7 +41,15 @@ pub struct M {
     pub heard: Vec<Heard> = []
     /// This machine only reads the arguments of an outside call.
     peeking: bool = false
+    /// The result type of the running function, 0 for none, or `IN_CLOSURE`.
+    ret: u64 = 0
+    /// Inside `@overflow(wrap)`.
+    wrap: bool = false
+    /// The last call was to something that can fail, so its `?` or `??` is about that failure.
+    can_fail: bool = false
 }
+
+priv const IN_CLOSURE: u64 = 0xffff_ffff
 
 pub fn M.new() -> M { M { val: unit(), notes: Set.new() } }
 
@@ -50,6 +58,8 @@ pub fn M.reset(mut m: M) {
     m.steps = 0
     m.depth = 0
     m.asked = 0
+    m.ret = 0
+    m.wrap = false
     m.counts.clear()
     m.told.clear()
 }
@@ -76,7 +86,7 @@ priv fn M.define(mut m: M, env: u64, name: str, move v: V) {
 
 priv fn M.lookup(m: M, env: u64, name: str) -> Option<(u64, u64)> {
     let e = env
-    while e != NO_SCOPE {
+    while e < m.scopes.len() {
         let i = m.scopes[e].names.len()
         while i > 0 {
             i -= 1
@@ -146,18 +156,28 @@ pub fn typed(g: Prog, move v: V, t: u64) -> V fails { Fault } {
     }
     let elem: u64 = if last_of(name) == "Bytes" { 0 } else if kids.len() > 0 { kids[kids.len() - 1] } else { 0 }
     if v.k == VK.Vec || v.k == VK.Set || v.k == VK.Map {
+        if elem != 0 && !names_type(g, v.t) { v.t = t }
         if elem == 0 || !needs_type(v.kids) && !needs_type(v.ks) { return v }
         for i in 0..v.kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), elem)? }
         for i in 0..v.ks.len() { v.ks[i] = typed(g, v.ks[i].clone(), kids[0])? }
         return v
     }
-    if v.k == VK.Case && v.kids.len() > 0 {
-        if name == "Option" || (name == "Result" && v.s == "Ok") {
+    if v.k == VK.Case {
+        // `try` gives an `Option` where one is expected.
+        if name == "Option" && v.s == "Ok" { v = case("Some", [v.kids[0].clone()]) }
+        if name == "Option" && v.s == "Err" { v = case("None", []) }
+        if name == "Option" && v.k == VK.Case && !names_type(g, v.t) { v.t = t }
+        if v.kids.len() > 0 && (name == "Option" || (name == "Result" && v.s == "Ok")) {
             if kids.len() > 0 { v.kids[0] = typed(g, v.kids[0].clone(), kids[0])? }
+            return v
+        }
+        if name == "Result" && v.s == "Err" && v.kids.len() > 0 && kids.len() > 1 {
+            v.kids[0] = typed(g, v.kids[0].clone(), kids[1])?
             return v
         }
         if resolve(g, g.nodes[t].ns, name) is .Some(d) {
             if g.nodes[d].k == K.Enum {
+                v.t = d
                 for c in g.nodes[d].kids {
                     if g.nodes[c].s != v.s { continue }
                     for i in 0..v.kids.len() {
@@ -170,12 +190,57 @@ pub fn typed(g: Prog, move v: V, t: u64) -> V fails { Fault } {
     v
 }
 
-/// Whether some integer in `vals` has no type yet.
+/// Whether the type at `t` says what its elements are. Inside generic code it is only `T`.
+priv fn names_type(g: Prog, t: u64) -> bool {
+    if t == 0 || g.nodes[t].k != K.Type { return t != 0 }
+    let kids = g.nodes[t].kids.clone()
+    if kids.len() == 0 { return is_int(g.nodes[t].s) || "bool str Bytes ()".split(" ").contains(g.nodes[t].s) || resolve(g, g.nodes[t].ns, g.nodes[t].s).is_some() }
+    for q in kids { if !names_type(g, q) { return false } }
+    true
+}
+
+/// The type of what `v`, a list, table or `Option`, holds: 0 when not known. `i` counts type arguments from the last.
+priv fn held(g: Prog, v: V, i: u64) -> u64 {
+    if v.k == VK.Fn || v.t == 0 || g.nodes[v.t].k != K.Type { return 0 }
+    let n = g.nodes[v.t].kids.len()
+    if i < n { g.nodes[v.t].kids[n - 1 - i] } else { 0 }
+}
+
+/// Whether some integer or variant in `vals` has no type yet.
 priv fn needs_type(vals: Vec<V>) -> bool {
     for v in vals {
         if v.k == VK.Int && v.s == "" { return true }
+        if v.k == VK.Case && v.t == 0 && !plain_case(v.s) { return true }
         if needs_type(v.kids) || needs_type(v.ks) { return true }
     }
+    false
+}
+
+/// A variant of `Option` or `Result`, unless a user's enum took the name.
+priv fn plain_case(s: str) -> bool { s == "Some" || s == "None" || s == "Ok" || s == "Err" }
+
+/// The enum a variant belongs to, or 0 for one of `std`.
+priv fn enum_of(g: Prog, v: V, line: u64) -> u64 fails { Fault } {
+    if plain_case(v.s) && g.nodes[v.t].k != K.Enum { return 0 }
+    if v.t != 0 || v.s == "Less" || v.s == "Equal" || v.s == "Greater" { return v.t }
+    let hit: u64 = 0
+    for full in g.defs.keys_view() {
+        let d = g.defs.lookup(full) ?? 0
+        if g.nodes[d].k != K.Enum || !has_case(g, d, v.s) { continue }
+        if hit != 0 { fail unsupported(line, "`.${v.s}` could be a variant of two enums: write the enum's name") }
+        hit = d
+    }
+    hit
+}
+
+/// The definition of the variant `v` is, once its enum is known.
+priv fn case_of(g: Prog, v: V) -> u64 {
+    for c in g.nodes[v.t].kids { if g.nodes[c].s == v.s { return c } }
+    0
+}
+
+priv fn has_case(g: Prog, d: u64, name: str) -> bool {
+    for c in g.nodes[d].kids { if g.nodes[c].s == name { return true } }
     false
 }
 
@@ -198,14 +263,39 @@ priv fn child(g: Prog, v: V, name: str, line: u64) -> u64 fails { Fault } {
 priv fn peek_at(m: M, p: Place) -> V { step_in(m.scopes[p.scope].vals[p.at], p.steps, 0) }
 
 priv fn step_in(v: V, steps: Vec<Step>, k: u64) -> V {
-    if k == steps.len() { v.clone() } else { step_in(v.kids[steps[k].i], steps, k + 1) }
+    if k == steps.len() { return v.clone() }
+    let s = steps[k]
+    if s.slice { return step_in(part(v, s.i, s.to), steps, k + 1) }
+    step_in(v.kids[s.i], steps, k + 1)
+}
+
+priv fn part(v: V, from: u64, to: u64) -> V {
+    let kids: Vec<V> = []
+    for i in from..to { kids.push(v.kids[i].clone()) }
+    list(move kids)
+}
+
+/// Whether every step still leads somewhere: a call may have shortened a list.
+priv fn reaches(v: V, steps: Vec<Step>, k: u64) -> bool {
+    if k == steps.len() { return true }
+    let s = steps[k]
+    if s.slice { return s.to <= v.kids.len() && reaches(part(v, s.i, s.to), steps, k + 1) }
+    s.i < v.kids.len() && reaches(v.kids[s.i], steps, k + 1)
 }
 
 priv fn step_set(mut v: V, steps: Vec<Step>, k: u64, move x: V) {
     if k == steps.len() {
         // A new number keeps the type of the variable it goes into.
         if x.k == VK.Int && x.s == "" && v.k == VK.Int { x.s = v.s.clone() }
+        if x.k != VK.Int && x.k != VK.Fn && x.t == 0 && v.k == x.k { x.t = v.t }
         v = move x
+        return
+    }
+    if steps[k].slice {
+        let from = steps[k].i
+        let sub = part(v, from, steps[k].to)
+        step_set(mut sub, steps, k + 1, move x)
+        for j in 0..std.num.min(sub.kids.len(), steps[k].to - from) { v.kids[from + j] = sub.kids[j].clone() }
         return
     }
     step_set(mut v.kids[steps[k].i], steps, k + 1, move x)
@@ -224,7 +314,23 @@ priv fn place(g: Prog, mut m: M, n: u64, env: u64) -> Option<Place> fails { Faul
         let v = peek_at(m, p)
         // `bytes.items` and the like name the same storage.
         if v.k == VK.Vec && g.nodes[n].s == "items" { return .Some(p) }
+        if (v.k == VK.Vec || v.k == VK.Str) && g.nodes[n].s == "len" { return .None }
         p.steps.push(Step { i: child(g, v, g.nodes[n].s, g.nodes[n].line)? })
+        return .Some(p)
+    }
+    if k == K.Block && g.nodes[n].kids.len() == 1 && g.nodes[n].n == 1 { return place(g, mut m, g.nodes[n].kids[0], env)? }
+    if k == K.Call && g.nodes[g.nodes[n].a].k == K.Member {
+        let f = g.nodes[g.nodes[n].a].s.clone()
+        let args = g.nodes[n].kids.clone()
+        if !(f == "slice_mut" && args.len() == 2) && !(f == "view_of_mut" && args.len() == 0) { return .None }
+        let .Some(p) = place(g, mut m, g.nodes[g.nodes[n].a].a, env)? else { return .None }
+        let len = peek_at(m, p).kids.len()
+        if peek_at(m, p).k != VK.Vec { return .None }
+        if f == "view_of_mut" { return .Some(p) }
+        let from = eval(g, mut m, args[0], env)?.n
+        let to = eval(g, mut m, args[1], env)?.n
+        if from > to || to > len { fail trap(g.nodes[n].line, "bounds_check: $from..$to of $len") }
+        p.steps.push(Step { i: from, to, slice: true })
         return .Some(p)
     }
     if k == K.Index && g.nodes[g.nodes[n].b].k != K.Range {
@@ -236,12 +342,34 @@ priv fn place(g: Prog, mut m: M, n: u64, env: u64) -> Option<Place> fails { Faul
         p.steps.push(Step { i: i.n })
         return .Some(p)
     }
+    if k == K.Index {
+        let .Some(p) = place(g, mut m, g.nodes[n].a, env)? else { return .None }
+        let v = peek_at(m, p)
+        if v.k != VK.Vec { return .None }
+        let (from, to, _) = range_of(g, mut m, g.nodes[n].b, v.kids.len(), env)?
+        if from > to || to > v.kids.len() { fail trap(g.nodes[n].line, "bounds_check: $from..$to of ${v.kids.len()}") }
+        p.steps.push(Step { i: from, to, slice: true })
+        return .Some(p)
+    }
     .None
+}
+
+/// Whether `n` makes a new value, so that a write to it is lost in Blood too.
+priv fn fresh(g: Prog, ns: str, n: u64) -> bool {
+    let k = g.nodes[n].k
+    if k == K.Mut { return fresh(g, ns, g.nodes[n].a) }
+    if k == K.Call {
+        let name = node_path(g, g.nodes[n].a) ?? return false
+        if last_of(name) == "new" || last_of(name) == "with_capacity" { return true }
+        let d = resolve(g, ns, name) ?? return false
+        return g.nodes[d].k == K.Fn && !g.nodes[g.nodes[d].c].flag
+    }
+    k == K.Int || k == K.Str || k == K.Bool || k == K.Arr || k == K.Rec || k == K.Tup || k == K.Unit || k == K.Un || k == K.Bin || k == K.Dot || k == K.Closure
 }
 
 /// The declared type of the field that `p` ends at, or 0.
 priv fn type_at(g: Prog, m: M, p: Place) -> u64 {
-    if p.steps.len() == 0 { return 0 }
+    if p.steps.len() == 0 || p.steps[p.steps.len() - 1].slice { return 0 }
     let up = p.steps.clone()
     let last = up.pop() ?? return 0
     let v = step_in(m.scopes[p.scope].vals[p.at], up, 0)
@@ -259,6 +387,10 @@ priv fn write_at(g: Prog, mut m: M, p: Place, move v: V) fails { Fault } {
             v.s = old.s.clone()
         }
     }
+    if t == 0 && v.k != VK.Int && v.k != VK.Fn {
+        let old = peek_at(m, p)
+        if old.k == v.k && old.t != 0 && g.nodes[old.t].k == K.Type { t = old.t }
+    }
     step_set(mut m.scopes[p.scope].vals[p.at], p.steps, 0, typed(g, move v, t)?)
 }
 
@@ -267,7 +399,8 @@ priv fn write_at(g: Prog, mut m: M, p: Place, move v: V) fails { Fault } {
 /// Stops when the untyped `v` can't have the type `t` it meets. Blood computes it as a `t` and traps.
 priv fn settle(t: str, v: V, line: u64) fails { Fault } {
     if fits(t, v.n) { return }
-    if v.n.to_i64() < 0 { fail Fault { why: .Unsupported, msg: "an integer without a type, ${num(v, "")}, used as a $t. Give it a type where it is written" } }
+    // `1 << 31` is a valid `i32`, but `2147483647 + 1` isn't: which one it was is no longer known.
+    if v.n.to_i64() < 0 || signed(t) && v.n >> width(t) == 0 { fail Fault { why: .Unsupported, msg: "an integer without a type, ${num(v, "")}, used as a $t. Give it a type where it is written" } }
     let at = if line == 0 { "" } else { " (type on line $line)" }
     fail Fault { why: .Trap, msg: "integer_overflow: ${num(v, "")} does not fit in $t$at" }
 }
@@ -304,7 +437,7 @@ fn arith(op: str, a: V, b: V, line: u64) -> V fails { Fault } {
     if signed(t) {
         let p = x.to_i64()
         let q = y.to_i64()
-        let z: Option<i64> = if op == "+" { try p.checked_add(q) } else if op == "-" { try p.checked_sub(q) } else if op == "*" { try p.checked_mul(q) } else if op == "/" { try p.checked_div(q) } else if q == -1 { .Some(0) } else { .Some(p % q) }
+        let z: Option<i64> = if op == "+" { try p.checked_add(q) } else if op == "-" { try p.checked_sub(q) } else if op == "*" { try p.checked_mul(q) } else if op == "/" { try p.checked_div(q) } else if q == -1 { if t != "" && x == wrap(t, 1 << (width(t) - 1)) { .None } else { .Some(0) } } else { .Some(p % q) }
         if z is .Some(w) { r = w.to_u64() } else { over = true }
     } else {
         let z: Option<u64> = if op == "+" { try x.checked_add(y) } else if op == "-" { try x.checked_sub(y) } else if op == "*" { try x.checked_mul(y) } else if op == "/" { .Some(x / y) } else { .Some(x % y) }
@@ -315,6 +448,56 @@ fn arith(op: str, a: V, b: V, line: u64) -> V fails { Fault } {
 }
 
 priv fn num(v: V, t: str) -> str { if signed(t) { "${v.n.to_i64()}" } else { "${v.n}" } }
+
+/// Arithmetic as the running function has it: checked, or wrapping under `@overflow(wrap)`.
+priv fn calc(g: Prog, m: M, op: str, a: V, b: V, line: u64) -> V fails { Fault } {
+    if !m.wrap || a.k != VK.Int || b.k != VK.Int { return binop(g, op, a, b, line)? }
+    let t = if a.s != "" { a.s.clone() } else { b.s.clone() }
+    if op == "+" { return int(t, wrap(t, a.n.wrapping_add(b.n))) }
+    if op == "-" { return int(t, wrap(t, a.n.wrapping_sub(b.n))) }
+    if op == "*" { return int(t, wrap(t, a.n.wrapping_mul(b.n))) }
+    if op == "<<" || op == ">>" { return binop(g, op, a, int(b.s, b.n & (width(a.s) - 1)), line)? }
+    binop(g, op, a, b, line)?
+}
+
+/// Whether comparing `v` would run a hand-written `Eq`, `Ord` or `Hash`.
+priv fn own_rules(g: Prog, v: V) -> bool {
+    if g.custom.len() == 0 { return false }
+    if v.k == VK.Rec && g.custom.contains(last_of(v.s)) { return true }
+    if v.k == VK.Case {
+        for t in g.custom.items_view() { if resolve_case(g, t, v.s) { return true } }
+    }
+    for x in v.kids { if own_rules(g, x) { return true } }
+    for x in v.ks { if own_rules(g, x) { return true } }
+    false
+}
+
+priv fn resolve_case(g: Prog, t: str, name: str) -> bool {
+    for full in g.defs.keys_view() { if last_of(full) == t && has_case(g, g.defs.lookup(full) ?? 0, name) { return true } }
+    false
+}
+
+/// The position of variant `v` in its enum, which derived `Ord` compares first.
+priv fn tag(g: Prog, v: V, line: u64) -> u64 fails { Fault } {
+    let d = enum_of(g, v, line)?
+    if d == 0 { return if v.s == "Some" || v.s == "Err" { 1 } else if v.s == "None" || v.s == "Ok" { 0 } else { fail unsupported(line, "the order of ${show(g, v)}") } }
+    for i in 0..g.nodes[d].kids.len() { if g.nodes[g.nodes[d].kids[i]].s == v.s { return i } }
+    fail unsupported(line, "the order of ${show(g, v)}")
+}
+
+/// Like `order`, for values that may hold variants.
+fn rank(g: Prog, a: V, b: V, line: u64) -> i64 fails { Fault } {
+    if a.k == VK.Case {
+        let x = tag(g, a, line)?
+        let y = tag(g, b, line)?
+        if x != y { return if x < y { -1 } else { 1 } }
+    } else if a.k != VK.Tup && a.k != VK.Rec && a.k != VK.Vec { return order(a, b) }
+    for i in 0..std.num.min(a.kids.len(), b.kids.len()) {
+        let o = rank(g, a.kids[i], b.kids[i], line)?
+        if o != 0 { return o }
+    }
+    if a.kids.len() < b.kids.len() { -1 } else if a.kids.len() == b.kids.len() { 0 } else { 1 }
+}
 
 /// -1, 0 or 1.
 fn order(a: V, b: V) -> i64 {
@@ -348,9 +531,9 @@ fn no_custom(g: Prog, v: V, line: u64) fails { Fault } {
 }
 
 priv fn binop(g: Prog, op: str, a: V, b: V, line: u64) -> V fails { Fault } {
+    if a.k != VK.Int && (own_rules(g, a) || own_rules(g, b)) { fail unsupported(line, "`$op` on a type with its own `Eq` or `Ord`") }
     if op == "==" || op == "!=" {
         if a.k != b.k { fail unsupported(line, "comparing ${show(g, a)} with ${show(g, b)}") }
-        no_custom(g, a, line)?
         if a.k == VK.Int && a.s != b.s { settle(if a.s == "" { b.s } else { a.s }, if a.s == "" { a } else { b }, line)? }
         return boolean(equal(a, b) == (op == "=="))
     }
@@ -360,10 +543,9 @@ priv fn binop(g: Prog, op: str, a: V, b: V, line: u64) -> V fails { Fault } {
         return string(move s)
     }
     if op == "<" || op == "<=" || op == ">" || op == ">=" {
-        if a.k != b.k || a.k == VK.Case || a.k == VK.Rec { fail unsupported(line, "`$op` on ${show(g, a)}") }
-        no_custom(g, a, line)?
+        if a.k != b.k || a.k == VK.Map || a.k == VK.Set || a.k == VK.Fn { fail unsupported(line, "`$op` on ${show(g, a)}") }
         if a.k == VK.Int && a.s != b.s { settle(if a.s == "" { b.s } else { a.s }, if a.s == "" { a } else { b }, line)? }
-        let o = order(a, b)
+        let o = rank(g, a, b, line)?
         return boolean(if op == "<" { o < 0 } else if op == "<=" { o <= 0 } else if op == ">" { o > 0 } else { o >= 0 })
     }
     if a.k == VK.Bool && b.k == VK.Bool && (op == "&" || op == "|" || op == "^") {
@@ -419,6 +601,11 @@ fn matches(g: Prog, mut m: M, n: u64, v: V, env: u64) -> bool fails { Fault } {
                 fail unsupported(line, "the pattern `$name` against ${show(g, v)}")
             }
             if last_of(v.s) != last_of(name) { return false }
+            // Two failure types may share a short name.
+            if v.k == VK.Rec { if resolve(g, g.nodes[n].ns, name) is .Some(d) && d != (g.defs.lookup(v.s) ?? d) { return false } }
+            if v.k == VK.Case && v.t != 0 && name.contains(".") {
+                if resolve(g, g.nodes[n].ns, name[..name.len() - last_of(name).len() - 1].clone()) is .Some(d) && d != v.t { return false }
+            }
             if g.nodes[n].n == 1 {
                 for i in 0..kids.len() {
                     if i >= v.kids.len() { fail unsupported(line, "the pattern `$name` has too many parts") }
@@ -426,7 +613,7 @@ fn matches(g: Prog, mut m: M, n: u64, v: V, env: u64) -> bool fails { Fault } {
                 }
             }
             if g.nodes[n].n == 2 {
-                let owner = if v.k == VK.Rec { g.defs.lookup(v.s) ?? 0 } else { find_case(g, g.nodes[n].ns, name, kids, line)? }
+                let owner = if v.k == VK.Rec { g.defs.lookup(v.s) ?? 0 } else if v.t != 0 && g.nodes[v.t].k == K.Enum { case_of(g, v) } else { find_case(g, g.nodes[n].ns, name, kids, line)? }
                 for q in kids {
                     for i in 0..g.nodes[owner].kids.len() {
                         if g.nodes[g.nodes[owner].kids[i]].s != g.nodes[q].s || i >= v.kids.len() { continue }
@@ -508,8 +695,56 @@ priv fn build(g: Prog, mut m: M, d: u64, n: u64, env: u64) -> V fails { Fault } 
         let .Some(x) = v else { fail unsupported(line, "the field `${g.nodes[f].s}` has no value") }
         kids.push(typed(g, x, g.nodes[f].c)?)
     }
-    if g.nodes[d].k == K.Case { return case(g.nodes[d].s, move kids) }
+    if g.nodes[d].k == K.Case {
+        let v = case(g.nodes[d].s, move kids)
+        for full in g.defs.keys_view() {
+            let e = g.defs.lookup(full) ?? 0
+            if g.nodes[e].k == K.Enum { for c in g.nodes[e].kids { if c == d { v.t = e } } }
+        }
+        return v
+    }
     V { k: .Rec, s: g.nodes[d].s.clone(), kids: move kids }
+}
+
+/// Whether the closure body at `n` names a variable that `env` sees. `own` holds its parameters.
+priv fn captures(g: Prog, m: M, n: u64, own: Vec<u64>, env: u64) -> bool {
+    if n == 0 { return false }
+    if g.nodes[n].k == K.Id {
+        for q in own { if g.nodes[q].s == g.nodes[n].s { return false } }
+        return m.lookup(env, g.nodes[n].s).is_some()
+    }
+    if g.nodes[n].k == K.Type { return false }
+    for q in g.nodes[n].kids { if captures(g, m, q, own, env) { return true } }
+    captures(g, m, g.nodes[n].a, own, env) || captures(g, m, g.nodes[n].b, own, env) || captures(g, m, g.nodes[n].c, own, env)
+}
+
+/// Whether `n` calls a local function value. Its type, and so whether it can fail, isn't known here.
+priv fn by_value(g: Prog, m: M, n: u64, env: u64) -> bool {
+    let f = g.nodes[n].a
+    g.nodes[n].k == K.Call && g.nodes[f].k == K.Id && m.lookup(env, g.nodes[f].s).is_some()
+}
+
+/// For `?` and `??`: whether `v` is the variant with a value, as `Some`, or the empty one.
+priv fn holds_one(g: Prog, v: V, line: u64) -> bool fails { Fault } {
+    let d = enum_of(g, v, line)?
+    if d == 0 || plain_case(v.s) {
+        if !plain_case(v.s) { fail unsupported(line, "`?` on ${show(g, v)}") }
+        return v.s == "Some" || v.s == "Ok"
+    }
+    let full: u64 = 0
+    for c in g.nodes[d].kids { full += g.nodes[c].kids.len() }
+    if g.nodes[d].kids.len() != 2 || full != 1 { fail unsupported(line, "`?` on ${show(g, v)}") }
+    v.kids.len() == 1
+}
+
+/// A condition whose `is` patterns bind names in `env`, for the code it guards.
+priv fn guard(g: Prog, mut m: M, n: u64, env: u64) -> bool fails { Fault } {
+    if g.nodes[n].k == K.Is {
+        let v = eval(g, mut m, g.nodes[n].a, env)?
+        return matches(g, mut m, g.nodes[n].b, v, env)?
+    }
+    if g.nodes[n].k == K.Bin && g.nodes[n].s == "&&" { return guard(g, mut m, g.nodes[n].a, env)? && guard(g, mut m, g.nodes[n].b, env)? }
+    truth(g, mut m, n, env)?
 }
 
 fn truth(g: Prog, mut m: M, n: u64, env: u64) -> bool fails { Fault } {
@@ -522,8 +757,9 @@ priv fn range_of(g: Prog, mut m: M, n: u64, len: u64, env: u64) -> (u64, u64, st
     let a = if g.nodes[n].a == 0 { int("", 0) } else { eval(g, mut m, g.nodes[n].a, env)? }
     let b = if g.nodes[n].b == 0 { int("u64", len) } else { eval(g, mut m, g.nodes[n].b, env)? }
     let t = if a.s != "" { a.s.clone() } else if b.s != "" { b.s.clone() } else { "" }
-    let end = if g.nodes[n].n == 1 { b.n + 1 } else { b.n }
     if signed(t) && (a.n.to_i64() < 0 || b.n.to_i64() < 0) { fail unsupported(g.nodes[n].line, "a range below zero") }
+    if g.nodes[n].n == 1 && b.n == std.u64.MAX { fail trap(g.nodes[n].line, "bounds_check: a range past the end") }
+    let end = if g.nodes[n].n == 1 { b.n + 1 } else { b.n }
     (a.n, end, t)
 }
 
@@ -531,6 +767,8 @@ priv fn range_of(g: Prog, mut m: M, n: u64, len: u64, env: u64) -> (u64, u64, st
 priv struct Back {
     from: u64
     to: Place
+    /// The call wrote `mut`.
+    said: bool = false
 }
 
 /// Evaluates a call's arguments. Those the callee may change come with their place.
@@ -550,7 +788,12 @@ pub fn invoke(g: Prog, mut m: M, d: u64, args: Vec<V>, up: u64, mut outs: Vec<V>
     let kids = g.nodes[d].kids.clone()
     if kids.len() != args.len() && g.nodes[d].k == K.Fn { fail unsupported(line, "`${g.nodes[d].s}` takes ${kids.len()} arguments, not ${args.len()}") }
     let was = m.ns.clone()
-    if g.nodes[d].k == K.Fn { m.ns = g.nodes[d].ns.clone() }
+    m.ns = g.nodes[d].ns.clone()
+    if up != NO_SCOPE && up >= m.scopes.len() { fail unsupported(line, "a closure that outlives the variables it uses") }
+    let ret = m.ret
+    let wrap = m.wrap
+    m.ret = if g.nodes[d].k == K.Fn { g.nodes[d].c } else { IN_CLOSURE }
+    m.wrap = false
     let env = m.open(up)
     for i in 0..kids.len() {
         if i < args.len() { m.define(env, g.nodes[kids[i]].s, typed(g, args[i].clone(), g.nodes[kids[i]].c)?) }
@@ -559,6 +802,8 @@ pub fn invoke(g: Prog, mut m: M, d: u64, args: Vec<V>, up: u64, mut outs: Vec<V>
     let got: Result<V, Fault> = try run_body(g, mut m, d, env)
     m.depth -= 1
     m.ns = move was
+    m.ret = ret
+    m.wrap = wrap
     for i in 0..kids.len() {
         // Parameters sit first in their scope, so a later variable of the same name doesn't hide them.
         outs.push(if i < args.len() && env < m.scopes.len() { m.scopes[env].vals[i].clone() } else { unit() })
@@ -580,7 +825,7 @@ priv fn run_body(g: Prog, mut m: M, d: u64, env: u64) -> V fails { Fault } {
 }
 
 /// Calls `d` with the argument nodes `list`, after `first` when the call is a method.
-priv fn call_def(g: Prog, mut m: M, d: u64, first: Option<(V, Option<Place>)>, list: Vec<u64>, env: u64) -> V fails { Fault } {
+priv fn call_def(g: Prog, mut m: M, d: u64, up: u64, first: Option<(V, Option<Place>)>, list: Vec<u64>, env: u64) -> V fails { Fault } {
     let args: Vec<V> = []
     let backs: Vec<Back> = []
     if first is .Some(f) {
@@ -589,17 +834,21 @@ priv fn call_def(g: Prog, mut m: M, d: u64, first: Option<(V, Option<Place>)>, l
     }
     for n in list {
         let (v, at) = m.arg(g, n, env)?
-        if at is .Some(p) { backs.push(Back { from: args.len(), to: p.clone() }) }
+        let said = g.nodes[n].k == K.Mut
+        if at is .Some(p) { backs.push(Back { from: args.len(), to: p.clone(), said: said && g.nodes[d].k == K.Closure }) } else if said && !fresh(g, m.ns, n) {
+            fail unsupported(g.nodes[n].line, "a `mut` argument that is not a variable, a field, an element or a slice")
+        }
         args.push(move v)
     }
-    let up = NO_SCOPE
     let node = d
     let outs: Vec<V> = []
     let got: Result<V, Fault> = try invoke(g, mut m, node, args, up, mut outs)
     let kids = g.nodes[d].kids.clone()
     for b in backs {
-        if b.from < kids.len() && b.from < outs.len() && g.nodes[kids[b.from]].n == 1 { write_at(g, mut m, b.to, outs[b.from].clone())? }
+        // A closure's plain parameter is `mut` when the call says so.
+        if b.from < kids.len() && b.from < outs.len() && (g.nodes[kids[b.from]].n == 1 || b.said) { write_at(g, mut m, b.to, outs[b.from].clone())? }
     }
+    m.can_fail = g.nodes[d].flag
     match got {
         .Ok(v) => v.clone()
         .Err(e) => fail Fault { why: e.why, msg: e.msg.clone() }
@@ -709,7 +958,11 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
             }
             fail why_missing(g, m.ns, g.nodes[n].s, line)
         }
-        .Closure => V { k: .Fn, n, t: env }
+        .Closure => V { k: .Fn, n, t: if captures(g, m, a, g.nodes[n].kids, env) { env } else { NO_SCOPE } }
+        .Wrap => {
+            m.wrap = true
+            eval(g, mut m, a, env)?
+        }
         .Index => index(g, mut m, n, env)?
         .Call => call(g, mut m, n, env)?
         .Un => {
@@ -719,47 +972,61 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
                 return int(v.s, wrap(v.s, ~v.n))
             }
             if g.nodes[n].s == "~" { return int(v.s, wrap(v.s, ~v.n)) }
-            // The most negative `i64` is written as a minus before a number that doesn't fit.
-            if g.nodes[a].k == K.Int && signed(v.s) && v.n == 1 << 63 { return v }
-            arith("-", int(v.s, 0), v, line)?
+            // The lowest `i64`, written out.
+            if g.nodes[a].k == K.Int && signed(v.s) && width(v.s) == 64 && v.n == 1 << 63 { return v }
+            calc(g, m, "-", int(v.s, 0), v, line)?
         }
         .Bin => {
             let op = g.nodes[n].s.clone()
-            if op == "&&" { return boolean(truth(g, mut m, a, env)? && truth(g, mut m, b, env)?) }
+            if op == "&&" {
+                let inner = m.open(env)
+                let yes = guard(g, mut m, n, inner)?
+                m.shut(inner)
+                return boolean(yes)
+            }
             if op == "||" { return boolean(truth(g, mut m, a, env)? || truth(g, mut m, b, env)?) }
             if op == "??" {
+                m.can_fail = false
                 let got: Result<V, Fault> = try eval(g, mut m, a, env)
+                let raw = m.can_fail && g.nodes[a].k == K.Call
                 match got {
                     .Err(e) => {
                         if e.why != Why.Raised { fail Fault { why: e.why, msg: e.msg.clone() } }
                         return eval(g, mut m, b, env)?
                     }
                     .Ok(v) => {
-                        if v.k == VK.Case && v.s == "Some" { return v.kids[0].clone() }
-                        if v.k == VK.Case && v.s == "None" { return eval(g, mut m, b, env)? }
-                        return v.clone()
+                        if raw || v.k != VK.Case { return v.clone() }
+                        if by_value(g, m, a, env) { fail unsupported(line, "`??` on the `${v.s}` that a function value gives") }
+                        if holds_one(g, v, line)? { return v.kids[0].clone() }
+                        return typed(g, eval(g, mut m, b, env)?, held(g, v, 0))?
                     }
                 }
             }
             let x = eval(g, mut m, a, env)?
             let y = eval(g, mut m, b, env)?
-            let r = binop(g, op, x, y, line)?
-            late(op, x, r, g.nodes[a].k == K.Un || g.nodes[b].k == K.Un, g.nodes[a].k == K.Bin, line)?
+            let r = calc(g, m, op, x, y, line)?
+            if !m.wrap { late(op, x, r, g.nodes[a].k == K.Un || g.nodes[b].k == K.Un, g.nodes[a].k == K.Bin, line)? }
             r
         }
         .Is => {
-            let v = eval(g, mut m, a, env)?
-            boolean(matches(g, mut m, b, v, env)?)
+            let inner = m.open(env)
+            let yes = guard(g, mut m, n, inner)?
+            m.shut(inner)
+            boolean(yes)
         }
         .Ask => {
+            m.can_fail = false
             let v = eval(g, mut m, a, env)?
-            if v.k != VK.Case { return v }
-            if v.s == "Some" || v.s == "Ok" { return v.kids[0].clone() }
-            if v.s == "None" || v.s == "Err" {
-                m.val = v.clone()
-                fail Fault { why: .Return }
+            if v.k != VK.Case || m.can_fail && g.nodes[a].k == K.Call { return v }
+            if by_value(g, m, a, env) { fail unsupported(line, "`?` on the `${v.s}` that a function value gives") }
+            if holds_one(g, v, line)? { return v.kids[0].clone() }
+            if v.s == "Err" {
+                if m.ret == IN_CLOSURE { fail unsupported(line, "`?` on a `Result` inside a closure") }
+                // In a function that returns no `Result`, the error is raised.
+                if last_of(g.nodes[m.ret].s) != "Result" { fail raise(mut m, v.kids[0].clone()) }
             }
-            v
+            m.val = v.clone()
+            fail Fault { why: .Return }
         }
         .Try => {
             let got: Result<V, Fault> = try eval(g, mut m, a, env)
@@ -803,24 +1070,41 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
             unit()
         }
         .Assign => {
+            if g.nodes[a].k == K.Id && g.nodes[a].s == "_" {
+                eval(g, mut m, b, env)?
+                return unit()
+            }
+            // The place comes first, then the old value, then the new one. The bounds are checked last.
+            let to: Result<Option<Place>, Fault> = try place(g, mut m, a, env)
+            let old = unit()
+            if to is .Ok(.Some(p)) && g.nodes[n].s != "" { old = peek_at(m, p) }
+            if to is .Err(e) && e.why != Why.Trap { fail Fault { why: e.why, msg: e.msg.clone() } }
             let v = eval(g, mut m, b, env)?
-            if g.nodes[a].k == K.Id && g.nodes[a].s == "_" { return unit() }
-            let .Some(p) = place(g, mut m, a, env)? else { fail unsupported(line, "this assignment is not supported") }
-            if g.nodes[n].s != "" { v = binop(g, g.nodes[n].s, peek_at(m, p), v, line)? }
+            if to is .Err(e) { fail Fault { why: e.why, msg: e.msg.clone() } }
+            let .Ok(.Some(q)) = to else { fail unsupported(line, "this assignment is not supported") }
+            let p = q.clone()
+            if !reaches(m.scopes[p.scope].vals[p.at], p.steps, 0) { fail trap(line, "bounds_check: the list became shorter") }
+            if g.nodes[n].s != "" {
+                v = calc(g, m, g.nodes[n].s, old, v, line)?
+                if !m.wrap { late(g.nodes[n].s, old, v, false, true, line)? }
+            }
             write_at(g, mut m, p, move v)?
             unit()
         }
         .If => {
             let inner = m.open(env)
-            let yes = truth(g, mut m, a, inner)?
-            let v = if yes { eval(g, mut m, b, inner)? } else if g.nodes[n].c != 0 { eval(g, mut m, g.nodes[n].c, inner)? } else { unit() }
+            if guard(g, mut m, a, inner)? {
+                let v = eval(g, mut m, b, inner)?
+                m.shut(inner)
+                return v
+            }
             m.shut(inner)
-            v
+            if g.nodes[n].c != 0 { eval(g, mut m, g.nodes[n].c, env)? } else { unit() }
         }
         .While => {
             while true {
                 let inner = m.open(env)
-                if !truth(g, mut m, a, inner)? {
+                if !guard(g, mut m, a, inner)? {
                     m.shut(inner)
                     break
                 }
@@ -840,7 +1124,7 @@ pub fn eval(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
                 m.val = unit()
                 if !turn(g, mut m, a, inner)? { break }
                 if vars.len() > 0 {
-                    if m.val.k != VK.Tup { fail unsupported(line, "this loop goes on without its next state") }
+                    if m.val.k != VK.Tup || m.val.kids.len() != vars.len() { fail unsupported(line, "this loop goes on without its next state") }
                     for i in 0..vars.len() { vals[i] = typed(g, m.val.kids[i].clone(), g.nodes[vars[i]].c)? }
                 }
                 m.shut(inner)
@@ -892,7 +1176,7 @@ priv fn arm(g: Prog, mut m: M, arms: Vec<u64>, v: V, env: u64) -> Option<V> fail
     for q in arms {
         let inner = m.open(env)
         if matches(g, mut m, g.nodes[q].a, v, inner)? {
-            if g.nodes[q].b == 0 || truth(g, mut m, g.nodes[q].b, inner)? {
+            if g.nodes[q].b == 0 || guard(g, mut m, g.nodes[q].b, inner)? {
                 if g.nodes[q].c == 0 { fail raise(mut m, v.clone()) }
                 let x = eval(g, mut m, g.nodes[q].c, inner)?
                 m.shut(inner)
@@ -906,13 +1190,17 @@ priv fn arm(g: Prog, mut m: M, arms: Vec<u64>, v: V, env: u64) -> Option<V> fail
 
 priv fn block_value(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     let inner = m.open(env)
-    let later: Vec<u64> = []
+    let later: Vec<(u64, u64)> = []
     let got: Result<V, Fault> = try block_lines(g, mut m, n, inner, mut later)
     let trapped = if got is .Err(e) { e.why == Why.Trap || e.why == Why.Unsupported } else { false }
     let failed = if got is .Err(e) { e.why == Why.Raised } else { false }
     if later.len() > 0 && !trapped {
         let held = m.val.clone()
-        while take_last(mut later) is .Some(q) {
+        while take_last(mut later) is .Some(w) {
+            let (q, seen) = w
+            // It sees only the names that came before it.
+            m.scopes[inner].names.truncate(seen)
+            m.scopes[inner].vals.truncate(seen)
             if g.nodes[q].n == 0 || failed { eval(g, mut m, g.nodes[q].a, inner)? }
         }
         m.val = move held
@@ -924,16 +1212,13 @@ priv fn block_value(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     }
 }
 
-priv fn take_last(mut v: Vec<u64>) -> Option<u64> {
-    if v.len() == 0 { return .None }
-    .Some(v.pop() ?? 0)
-}
+priv fn take_last(mut v: Vec<(u64, u64)>) -> Option<(u64, u64)> { (try v.pop()).ok() }
 
-priv fn block_lines(g: Prog, mut m: M, n: u64, env: u64, mut later: Vec<u64>) -> V fails { Fault } {
+priv fn block_lines(g: Prog, mut m: M, n: u64, env: u64, mut later: Vec<(u64, u64)>) -> V fails { Fault } {
     let v = unit()
     for q in g.nodes[n].kids {
         if g.nodes[q].k == K.Defer {
-            later.push(q)
+            later.push((q, m.scopes[env].names.len()))
             v = unit()
         } else {
             v = eval(g, mut m, q, env)?
@@ -948,22 +1233,30 @@ priv fn for_loop(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     let body = g.nodes[n].c
     let done = true
     if g.nodes[over].k == K.Range {
-        let (from, to, t) = range_of(g, mut m, over, 0, env)?
-        let i = from
-        while i < to {
+        if g.nodes[over].a == 0 || g.nodes[over].b == 0 { fail unsupported(line, "a loop over a range with no end") }
+        let at = eval(g, mut m, g.nodes[over].a, env)?
+        let to = eval(g, mut m, g.nodes[over].b, env)?
+        if at.k != VK.Int || to.k != VK.Int { fail unsupported(line, "a loop from ${show(g, at)}") }
+        let t = if at.s != "" { at.s.clone() } else if to.s != "" { to.s.clone() } else { "u64" }
+        at.s = t.clone()
+        to.s = t.clone()
+        let last = g.nodes[over].n == 1
+        while order(at, to) < 0 || (last && at.n == to.n) {
             let inner = m.open(env)
-            matches(g, mut m, g.nodes[n].a, int(if t == "" { "u64" } else { t }, i), inner)?
+            matches(g, mut m, g.nodes[n].a, at, inner)?
             let on = turn(g, mut m, body, inner)?
             m.shut(inner)
             if !on {
                 done = false
                 break
             }
-            i += 1
+            if at.n == to.n { break }
+            at.n = at.n.wrapping_add(1)
         }
     } else {
         let home: Option<Place> = if g.nodes[over].k == K.Mut { place(g, mut m, over, env)? } else { .None }
         let v = if home is .Some(p) { peek_at(m, p) } else { eval(g, mut m, over, env)? }
+        if g.nodes[over].k == K.Mut && (home is .None || g.nodes[g.nodes[n].a].k != K.PBind) { fail unsupported(line, "this `mut` loop") }
         if v.k != VK.Vec && v.k != VK.Set { fail unsupported(line, "looping over ${show(g, v)}") }
         for i in 0..v.kids.len() {
             let inner = m.open(env)
@@ -1000,11 +1293,39 @@ priv fn read(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     if place(g, mut m, n, env)? is .Some(p) { return peek_at(m, p) }
     let line = g.nodes[n].line
     let name = node_path(g, n) ?? ""
-    if name != "" && m.lookup(env, root_of(name)) is .None { return global(g, mut m, name, line)? }
+    if name != "" && m.lookup(env, root_of(name)) is .None && !on_value(g, m.ns, name) { return global(g, mut m, name, line)? }
     // A field of a value with no home, such as `f().x`.
     let v = eval(g, mut m, g.nodes[n].a, env)?
     if v.k == VK.Vec && g.nodes[n].s == "len" { return int("u64", v.kids.len()) }
+    if v.k == VK.Str && g.nodes[n].s == "len" { return int("u64", v.s.len()) }
     v.kids[child(g, v, g.nodes[n].s, line)?].clone()
+}
+
+/// Whether the name before the last dot is a constant or a variant, so that `name` is a field or a method of it.
+priv fn on_value(g: Prog, ns: str, name: str) -> bool {
+    let short = last_of(name)
+    if short.len() == name.len() || g.any.contains(name) || resolve(g, ns, name).is_some() { return false }
+    let owner = name[..name.len() - short.len() - 1].clone()
+    if is_variant(g, ns, owner) || on_value(g, ns, owner) { return true }
+    if resolve(g, ns, owner) is .Some(d) { return g.nodes[d].k == K.Const }
+    let end = last_of(owner)
+    end.len() < owner.len() && (end == "MAX" || end == "MIN") && is_int(last_of(owner[..owner.len() - end.len() - 1]))
+}
+
+/// The variant `name` of the enum it names.
+priv fn owned_case(g: Prog, ns: str, name: str, move kids: Vec<V>) -> V fails { Fault } {
+    let short = last_of(name)
+    let v = case(short, move kids)
+    if resolve(g, ns, name[..name.len() - short.len() - 1]) is .Some(d) {
+        for c in g.nodes[d].kids {
+            if g.nodes[d].k != K.Enum || g.nodes[c].s != short { continue }
+            v.t = d
+            for i in 0..v.kids.len() {
+                if i < g.nodes[c].kids.len() { v.kids[i] = typed(g, v.kids[i].clone(), g.nodes[g.nodes[c].kids[i]].c)? }
+            }
+        }
+    }
+    v
 }
 
 priv fn root_of(s: str) -> str from {} {
@@ -1037,7 +1358,7 @@ priv fn global(g: Prog, mut m: M, name: str, line: u64) -> V fails { Fault } {
         }
         if resolve(g, m.ns, owner) is .Some(d) {
             if g.nodes[d].k == K.Enum {
-                for c in g.nodes[d].kids { if g.nodes[c].s == short { return case(short, []) } }
+                for c in g.nodes[d].kids { if g.nodes[c].s == short { return owned_case(g, m.ns, name, [])? } }
             }
         }
         if t == "Option" || t == "Result" || t == "Ordering" { return case(short, []) }
@@ -1079,7 +1400,8 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
     let a = g.nodes[n].a
     let kids = g.nodes[n].kids.clone()
     let name = node_path(g, a) ?? ""
-    let local = name != "" && (m.lookup(env, root_of(name)).is_some() || on_constant(g, m.ns, name))
+    let local = name != "" && (m.lookup(env, root_of(name)).is_some() || on_value(g, m.ns, name))
+    m.can_fail = false
     if name != "" && !local {
         if g.any.lookup(name) is .Some(q) {
             m.hear(g, name, q, kids, env)
@@ -1087,55 +1409,84 @@ priv fn call(g: Prog, mut m: M, n: u64, env: u64) -> V fails { Fault } {
         }
         if is_broken(g, m.ns, name) { fail why_missing(g, m.ns, name, line) }
         if resolve(g, m.ns, name) is .Some(d) {
-            if g.nodes[d].k == K.Fn { return call_def(g, mut m, d, .None, kids, env)? }
+            if g.nodes[d].k == K.Fn { return call_def(g, mut m, d, NO_SCOPE, .None, kids, env)? }
             if g.nodes[d].k == K.Refined {
                 let v = eval(g, mut m, kids[0], env)?
-                if !refined(g, mut m, d, v)? { fail trap(line, "refinement: ${show(g, v)} is not a `$name`") }
+                if !refined(g, mut m, d, v)? { fail trap(line, "assertion_failed: ${show(g, v)} is not a `$name`") }
                 return typed(g, move v, g.nodes[d].c)?
             }
         }
         // `Type.f(x)` or `std.x.f(x)`.
         let args: Vec<V> = []
+        if name.ends_with(".check") && kids.len() == 1 {
+            if resolve(g, m.ns, name[..name.len() - 6]) is .Some(d) && g.nodes[d].k == K.Refined {
+                let v = eval(g, mut m, kids[0], env)?
+                return if refined(g, mut m, d, v)? { case("Some", [typed(g, move v, g.nodes[d].c)?]) } else { case("None", []) }
+            }
+        }
+        if name.ends_with("_mut") { fail unsupported(line, "`$name` lends its argument") }
         let first: Option<Place> = .None
         for i in 0..kids.len() {
             let (v, at) = m.arg(g, kids[i], env)?
+            if g.nodes[kids[i]].k == K.Mut && (i > 0 || at is .None) && !fresh(g, m.ns, kids[i]) { fail unsupported(line, "this `mut` argument of `$name`") }
             if i == 0 { first = move at }
             args.push(move v)
         }
-        if static_call(g, mut m, name, args, first, line)? is .Some(v) { return v.clone() }
-        if is_variant(g, m.ns, name) { return case(last_of(name), move args) }
+        if is_variant(g, m.ns, name) { return owned_case(g, m.ns, name, move args)? }
+        if static_call(g, mut m, name, args, first, line)? is .Some(v) { return typed(g, v.clone(), g.nodes[a].c)? }
         fail why_missing(g, m.ns, name, line)
     }
     if g.nodes[a].k == K.Member {
         let (recv, at) = m.arg(g, g.nodes[a].a, env)?
         let f = g.nodes[a].s.clone()
-        if companion(g, recv, f, line)? is .Some(d) { return call_def(g, mut m, d, .Some((recv, at)), kids, env)? }
+        if companion(g, recv, f, line)? is .Some(d) {
+            let self_mut = g.nodes[d].kids.len() > 0 && g.nodes[g.nodes[d].kids[0]].n == 1
+            if self_mut && at is .None && !fresh(g, m.ns, g.nodes[a].a) { fail unsupported(line, "`.$f` changes a value that is not a variable, a field or an element") }
+            return call_def(g, mut m, d, NO_SCOPE, .Some((recv, at)), kids, env)?
+        }
+        if f.ends_with("_mut") { fail unsupported(line, "`.$f` lends its receiver") }
         let args: Vec<V> = []
         for k in kids {
+            if g.nodes[k].k == K.Mut { fail unsupported(line, "a `mut` argument of `.$f`") }
             let (v, _) = m.arg(g, k, env)?
             args.push(move v)
         }
-        let me = recv.clone()
-        let out = method(g, mut m, mut me, f, args, line)?
-        if at is .Some(p) {
-            if !same(me, recv) { write_at(g, mut m, p, move me)? }
+        // A number put in a list or a table takes the type of its elements.
+        let n = args.len()
+        if n > 0 && recv.k != VK.Case && "push insert push_linear contains".split(" ").contains(f) {
+            args[n - 1] = typed(g, args[n - 1].clone(), held(g, recv, 0))?
+            if recv.k == VK.Map { args[0] = typed(g, args[0].clone(), held(g, recv, 1))? }
         }
-        return out
+        if g.custom.len() > 0 && !("push pop len is_empty clear clone".split(" ").contains(f)) {
+            for x in args { if own_rules(g, x) { fail unsupported(line, "`.$f` on a type with its own `Eq` or `Ord`") } }
+            if own_rules(g, recv) { fail unsupported(line, "`.$f` on a type with its own `Eq` or `Ord`") }
+        }
+        if f == "cmp" && args.len() == 1 && recv.k != VK.Int && recv.k == args[0].k {
+            let o = rank(g, recv, args[0], line)?
+            return case(if o < 0 { "Less" } else if o == 0 { "Equal" } else { "Greater" }, [])
+        }
+        let me = recv.clone()
+        let got: Result<V, Fault> = try method(g, mut m, mut me, f, args, line)
+        m.can_fail = may_fail(recv, f)
+        if !same(me, recv) {
+            if at is .Some(p) { write_at(g, mut m, p, move me)? } else if !fresh(g, m.ns, g.nodes[a].a) && got is .Ok(_) {
+                fail unsupported(line, "`.$f` changes a value that is not a variable, a field or an element")
+            }
+        }
+        match got {
+            .Ok(v) => return v.clone()
+            .Err(e) => fail Fault { why: e.why, msg: e.msg.clone() }
+        }
     }
     let f = eval(g, mut m, a, env)?
-    let args: Vec<V> = []
-    for k in kids { args.push(eval(g, mut m, k, env)?) }
-    apply(g, mut m, f, args, line)?
+    if f.k != VK.Fn { fail unsupported(line, "calling ${show(g, f)}") }
+    call_def(g, mut m, f.n, f.t, .None, kids, env)?
 }
 
-/// Whether `name` is a method called on a constant, such as `LIMIT.to_u8` or `std.u64.MAX.to_u8`.
-priv fn on_constant(g: Prog, ns: str, name: str) -> bool {
-    let f = last_of(name)
-    if f.len() == name.len() || resolve(g, ns, name).is_some() { return false }
-    let owner = name[..name.len() - f.len() - 1].clone()
-    if resolve(g, ns, owner) is .Some(d) { return g.nodes[d].k == K.Const }
-    let c = last_of(owner)
-    (c == "MAX" || c == "MIN") && owner.len() > c.len() && is_int(last_of(owner[..owner.len() - c.len() - 1]))
+/// Whether the built-in method `f` fails rather than answer an `Option`.
+priv fn may_fail(recv: V, f: str) -> bool {
+    if recv.k == VK.Vec { return !("get_view get_cloned try_pop try_remove first last find find_index position lookup min max clone".split(" ").contains(f)) }
+    recv.k == VK.Map && f == "get"
 }
 
 priv fn is_variant(g: Prog, ns: str, name: str) -> bool {
@@ -1155,21 +1506,15 @@ priv fn companion(g: Prog, v: V, f: str, line: u64) -> Option<u64> fails { Fault
         return g.defs.lookup("${v.s}.$f")
     }
     if v.k != VK.Case { return .None }
-    let hit: Option<u64> = .None
-    let names: Vec<str> = g.defs.keys()
-    for full in g.broken.keys_view() { if !g.defs.contains(full) { names.push(full.clone()) } }
-    for full in names {
-        if !full.ends_with(".$f") { continue }
-        let owner = full[..full.len() - f.len() - 1].clone()
-        let d = g.defs.lookup(owner) ?? 0
-        if g.nodes[d].k != K.Enum { continue }
-        for c in g.nodes[d].kids { if g.nodes[c].s == v.s {
-            if g.broken.contains(full) { fail why_missing(g, "", full, line) }
-            if hit is .Some(_) { fail unsupported(line, "`.$f` on `.${v.s}` could be a method of two enums: write the enum's name") }
-            hit = .Some(g.defs.lookup(full) ?? 0)
-        } }
-    }
-    hit
+    let some = false
+    for full in g.defs.keys_view() { if full.ends_with(".$f") { some = true } }
+    for full in g.broken.keys_view() { if full.ends_with(".$f") { some = true } }
+    if !some { return .None }
+    let d = enum_of(g, v, line)?
+    if d == 0 { return .None }
+    let full = "${g.nodes[d].s}.$f"
+    if g.broken.contains(full) { fail why_missing(g, "", full, line) }
+    g.defs.lookup(full)
 }
 
 /// Whether `v` keeps the rule of the refined type at `d`.

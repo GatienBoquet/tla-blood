@@ -2,6 +2,9 @@
 ///
 /// The worker is a process that Blood Browser starts and talks to over a socket. Here the process
 /// and the socket are replaced by the answers below. They include bytes that nobody asked for.
+///
+/// One number of the code is changed: `run.sh` makes it read 8 bytes at a time instead of 262144,
+/// because each state holds the buffer. A real `recv` of 4 bytes doesn't fill either one.
 namespace app
 
 // The kernel's side. Each answer listed is explored.
@@ -35,7 +38,7 @@ pub struct World {
 pub fn init() -> World {
     World { pool: Pool {
         config: PoolConfig { size: 1, max_pages: 2 }, workers: [Worker { tx: [], rx: [] }], dead: [], finished: [], stats: PoolStats {}
-        env: [], flops: 0, retry_at: 0, next_look: 0, page_size: 1, scratch: [0, 0, 0, 0]
+        env: [], flops: 0, retry_at: 0, next_look: 0, page_size: 1, scratch: [0, 0, 0, 0, 0, 0, 0, 0]
     } }
 }
 

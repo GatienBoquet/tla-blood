@@ -10,4 +10,5 @@ Package {
         "examples/blood-browser/pool_model.blood"
         "examples/blood-browser/queue_model.blood"
     ]
+    ffi: Ffi {}
 }

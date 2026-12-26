@@ -1,0 +1,125 @@
+/// Calls that must trap. The tests in `traps_tests.blood` run each one with the real compiler,
+/// and `check_tests.blood` runs each one with the interpreter.
+namespace conformance
+
+fn same<T>(move x: T) -> T { x }
+
+pub fn add_u8() -> u8 { same(255u8) + 1 }
+pub fn add_u16() -> u16 { same(65535u16) + 1 }
+pub fn add_u32() -> u32 { same(4294967295u32) + 1 }
+pub fn add_u64() -> u64 { same(std.u64.MAX) + 1 }
+pub fn add_i8() -> i8 { same(127i8) + 1 }
+pub fn add_i16() -> i16 { same(32767i16) + 1 }
+pub fn add_i32() -> i32 { same(2147483647i32) + 1 }
+pub fn add_i64() -> i64 { same(std.i64.MAX) + 1 }
+pub fn sub_u8() -> u8 { same(0u8) - 1 }
+pub fn sub_u16() -> u16 { same(0u16) - 1 }
+pub fn sub_u32() -> u32 { same(0u32) - 1 }
+pub fn sub_u64() -> u64 { same(0u64) - 1 }
+pub fn sub_i8() -> i8 { same(std.i8.MIN) - 1 }
+pub fn sub_i16() -> i16 { same(std.i16.MIN) - 1 }
+pub fn sub_i32() -> i32 { same(std.i32.MIN) - 1 }
+pub fn sub_i64() -> i64 { same(std.i64.MIN) - 1 }
+pub fn mul_u8() -> u8 { same(16u8) * 16 }
+pub fn mul_u16() -> u16 { same(256u16) * 256 }
+pub fn mul_u32() -> u32 { same(65536u32) * 65536 }
+pub fn mul_u64() -> u64 { same(4294967296u64) * 4294967296 }
+pub fn mul_i8() -> i8 { same(-64i8) * 3 }
+pub fn mul_i16() -> i16 { same(-256i16) * 256 }
+pub fn mul_i32() -> i32 { same(65536i32) * 65536 }
+pub fn mul_i64() -> i64 { same(std.i64.MIN) * 2 }
+pub fn neg_i8() -> i8 { -same(std.i8.MIN) }
+pub fn neg_i16() -> i16 { -same(std.i16.MIN) }
+pub fn neg_i32() -> i32 { -same(std.i32.MIN) }
+pub fn neg_i64() -> i64 { -same(std.i64.MIN) }
+pub fn div_min_i8() -> i8 { same(std.i8.MIN) / -1 }
+pub fn div_min_i16() -> i16 { same(std.i16.MIN) / -1 }
+pub fn div_min_i32() -> i32 { same(std.i32.MIN) / -1 }
+pub fn div_min_i64() -> i64 { same(std.i64.MIN) / -1 }
+pub fn rem_min_i8() -> i8 { same(std.i8.MIN) % -1 }
+pub fn rem_min_i16() -> i16 { same(std.i16.MIN) % -1 }
+pub fn rem_min_i32() -> i32 { same(std.i32.MIN) % -1 }
+pub fn rem_min_i64() -> i64 { same(std.i64.MIN) % -1 }
+pub fn add_assign() -> u8 {
+    let x: u8 = 250
+    x += 10
+    x
+}
+pub fn add_element() -> u8 {
+    let v: Vec<u8> = []
+    v.push(200)
+    v[0] + 100
+}
+pub fn add_payload() -> u8 {
+    let o: Option<u8> = .None
+    o = .Some(200)
+    (o ?? 0) + 100
+}
+pub fn add_after_narrowing() -> u8 { same(511u32).to_u8() + 1 }
+fn wraps(x: u8) -> u8 { x + 1 }
+
+@overflow(wrap)
+fn calls_checked(x: u8) -> u8 { wraps(x) }
+pub fn wrap_is_not_inherited() -> u8 { calls_checked(255) }
+
+pub fn div_zero_u64() -> u64 { 1 / same(0u64) }
+pub fn div_zero_i32() -> i32 { 1 / same(0i32) }
+pub fn rem_zero_u8() -> u8 { 1 % same(0u8) }
+pub fn rem_zero_i64() -> i64 { 1 % same(0i64) }
+pub fn div_assign_zero() -> u64 {
+    let x: u64 = 3
+    x /= same(0u64)
+    x
+}
+
+pub fn shl_u8() -> u8 { same(1u8) << same(8u8) }
+pub fn shl_u64() -> u64 { same(1u64) << same(64u64) }
+pub fn shr_u16() -> u16 { same(1u16) >> same(16u16) }
+pub fn shr_i32() -> i32 { same(1i32) >> same(32i32) }
+pub fn shift_below_zero() -> i64 { same(1i64) << same(-1i64) }
+
+pub fn read_past_end() -> u64 {
+    let v: Vec<u64> = [1, 2]
+    v[same(2u64)]
+}
+pub fn write_past_end() {
+    let v: Vec<u64> = [1, 2]
+    v[same(2u64)] = 1
+}
+pub fn array_past_end() -> u64 {
+    let v: [u64; 2] = [1, 2]
+    v[same(2u64)]
+}
+pub fn slice_past_end() -> u64 {
+    let v: Vec<u64> = [1, 2]
+    v[..same(3u64)].len()
+}
+pub fn slice_backwards() -> u64 {
+    let v: Vec<u64> = [1, 2]
+    v[same(2u64)..same(1u64)].len()
+}
+fn first(mut s: [u64]) { s[0] = 1 }
+pub fn mut_slice_past_end() {
+    let v: Vec<u64> = [1, 2]
+    first(mut v[same(1u64)..same(3u64)])
+}
+pub fn write_in_empty_slice() {
+    let v: Vec<u64> = [1, 2]
+    first(mut v[same(2u64)..])
+}
+fn cut(mut v: Vec<u64>) -> u64 {
+    v.clear()
+    7
+}
+pub fn list_shrinks_before_write() {
+    let v: Vec<u64> = [1]
+    v[0] = cut(mut v)
+}
+
+pub fn failed_assert() { assert same(1u64) == 2 }
+type Small = u64 where self < 4
+pub fn broken_refinement() -> u64 { Small(same(4u64)) + 1 }
+
+fn positive(n: u64) -> u64 requires n > 0 requires n < 9 { n }
+pub fn broken_requires() -> u64 { positive(same(0u64)) }
+pub fn broken_second_requires() -> u64 { positive(same(9u64)) }

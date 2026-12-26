@@ -1,0 +1,31 @@
+namespace tla_blood
+
+/// Runs the functions of `conformance/` with the interpreter. The other tests there run them in real Blood.
+priv fn source(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("conformance/$name")? }
+
+test "every fact is true in the interpreter" {
+    provide { std.sys.Host } {
+        let r = check([("facts.blood", source("facts.blood")?)], Config {})
+        assert r.text.contains("PASS  1 states")
+        assert r.status == 0
+    }
+}
+
+test "every trap is the same trap in the interpreter" {
+    provide { std.sys.Host } {
+        let code = source("traps.blood")?
+        let ran: u64 = 0
+        // Each line of the real test reads `traps("KIND", { => { let _ = NAME() } })`.
+        for line in source("traps_tests.blood")?.split("\n") {
+            let row = line.trim()
+            if !row.starts_with("traps(\"") { continue }
+            let kind = row.split("\"")[1].clone()
+            let name = row.split("let _ = ")[1].split("(")[0].clone()
+            let model = "namespace m\npub struct S { n: u64 = 0 }\npub fn init() -> S { S {} }\npub fn go(mut s: S) { conformance.$name() }\n"
+            let r = check([("traps.blood", code.clone()), ("m.blood", model)], Config {})
+            assert "$name: ${r.status} ${r.text.contains("traps: $kind")}" == "$name: 12 true"
+            ran += 1
+        }
+        assert ran == 63
+    }
+}

@@ -362,6 +362,6 @@ test "std that isn't known never passes" {
     assert stops("s.n = std.bytes.load_u48_le(\"abcdefgh\", 0)", "STOPPED")
     assert stops("let b: Vec<u8> = [1]\n b.set(1, 2) ?? ()", "`set` at 1 of 1")
     assert stops("let t = \"a\"\n t.push_scalar(65)", "the string method `push_scalar`")
-    assert stops("let xs: Vec<Option<u64>> = [.None, .Some(1)]\n xs.sort()", "`sort` of structs or enums")
+    assert holds("let xs: Vec<Option<u64>> = [.Some(1), .None]\n xs.sort_unstable()\n xs[0].is_none()")
     assert stops("let t = \"a\".repeat(3)", "the string method `repeat`")
 }

@@ -12,7 +12,7 @@ This is our own work. The Blood Browser project isn't involved in it and doesn't
 | Many-URL loop, `pkg/app/cli_many.blood` (hand-written model) | Giving up throws no finished page away | Broken: finished pages are dropped when workers can't start | 10 steps |
 | Request queue, `pkg/app/serve.blood` | The linked list stays sound | Passes: 16 states | none |
 
-The pool, chunk, DNS and queue models run the project's real functions, with only outside calls replaced. `many_model.blood` is a hand-written model of the loop in `cli_many.blood`, not the file itself.
+The pool, chunk, DNS and queue models run the project's real functions, with only outside calls replaced and, for the pool, a smaller read buffer. `many_model.blood` is a hand-written model of the loop in `cli_many.blood`, not the file itself.
 
 ## How sure are the bugs?
 
@@ -68,7 +68,7 @@ The lookup says `.Done` while `addrs` is still empty, so the caller concludes th
 
 ## What the models leave out
 
-- **Pool:** one worker, two jobs and at most three starts. The kernel gives only the answers listed at the top of the model. Memory use is always 0, writes always succeed, and large answers sent through a pipe are never tried. The search stops at the first broken rule, so the second rule (a cancelled job stays silent) is not fully checked.
+- **Pool:** one worker, two jobs and at most three starts. The kernel gives only the answers listed at the top of the model. `run.sh` makes the code read 8 bytes at a time instead of 262,144, the only change to it, because each state holds that buffer. Memory use is always 0, writes always succeed, and large answers sent through a pipe are never tried. The search stops at the first broken rule, so the second rule (a cancelled job stays silent) is not fully checked.
 - **Chunks:** three one-byte chunks, each whole and well formed. The model shows that the count grows, not the refusal itself, which needs 65,536 chunks.
 - **DNS:** only truncated answers without an address. Timeouts, other servers and answers that did fit aren't tried.
 - **Many URLs:** three pages and two workers. A worker dies only while it loads a page, and starting one works, fails or is put off. Because the model is written by hand, it can differ from the real loop.

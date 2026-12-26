@@ -91,8 +91,11 @@ Exit status: 0 pass, 1 could not finish, 11 deadlock, 12 a rule broke or the cod
 This is version 0.3, and Blood itself is pre-alpha.
 
 - It interprets the source itself and doesn't use the Blood compiler. It doesn't check types or ownership: run `blood check` first.
-- Not supported: floats, block strings, traits and `impl`, services and layers, tasks, `ensures`, named arguments and most of `std`. `provide` runs only its body.
-- Code it can't run stops the search with status 1. It never counts as a pass. A definition that can't be read, or that is defined twice, stops the run when it is in the model or when something uses it.
+- `conformance/` holds facts about the language and calls that must trap. `blood test` runs each one in real Blood and in the interpreter.
+- Not supported: floats, block strings, traits and `impl`, services and layers, tasks, `ensures`, named arguments and the parts of `std` that `std_calls.blood` and `builtin.blood` don't list. `provide` runs only its body.
+- Code it can't run stops the search with status 1. It never counts as a pass, except in the arguments of a `tla-any` call, where a note says so. A definition that can't be read, or that is defined twice, stops the run when it is in the model or when something uses it.
+- It doesn't infer types from later lines, so some arithmetic between bare numbers, such as `let x: i64 = 0 - 1`, stops the run.
+- Long lists are slow: every element is a value of its own.
 - It checks safety only, not "this happens eventually". It doesn't generate TLA+ or prove anything.
 
 ## License
