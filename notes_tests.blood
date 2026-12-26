@@ -1,8 +1,8 @@
 namespace tla_blood
 
-const START: str = "namespace t\npub struct S { n: u64 = 0, xs: Vec<u64> = [] }\npub fn init() -> S { S {} }\n"
+const NOTES_START: str = "namespace t\npub struct S { n: u64 = 0, xs: Vec<u64> = [] }\npub fn init() -> S { S {} }\n"
 
-fn text_of(body: str) -> str { check([("t.blood", "$START$body")], Config {}).text }
+fn text_of(body: str) -> str { check([("t.blood", "$NOTES_START$body")], Config {}).text }
 
 /// Whether a run where `go` makes the call `e` says that one answer hides its arguments.
 fn varies(any: str, e: str) -> bool {
@@ -57,13 +57,13 @@ test "an answer that replaces code is told" {
     assert text_of("${src}pub fn ok(s: S) -> bool { s.n == 0 }").contains(want)
     // Code that TLA-blood can't read counts too, but its own few definitions of `std` don't.
     let code = "namespace t\nfn two() -> u64 ensures { r => r > 0 } { 2 }"
-    assert check([("code.blood", code), ("t.blood", "${START}// tla-any two = 1\npub fn go(mut s: S) { s.n = two() }")], Config {}).text.contains(want)
+    assert check([("code.blood", code), ("t.blood", "${NOTES_START}// tla-any two = 1\npub fn go(mut s: S) { s.n = two() }")], Config {}).text.contains(want)
     assert !text_of("// tla-any std.os.EINTR = 1\npub fn go(mut s: S) { s.n = std.os.EINTR }").contains("replaces")
 }
 
 test "a pass that explored nothing is told" {
     let want = "PASS  1 states, 0 steps, depth 1\nWARNING  nothing was explored"
-    let idle = check([("t.blood", "${START}pub fn go(mut s: S) { s.n = 0 }")], Config {})
+    let idle = check([("t.blood", "${NOTES_START}pub fn go(mut s: S) { s.n = 0 }")], Config {})
     assert idle.status == 0 && idle.text.contains(want) && idle.text.contains("note: go never changed any state")
     assert text_of("pub fn ok(s: S) -> bool { s.n == 0 }").contains(want)
     assert !text_of("pub fn go(mut s: S) { s.n = 1 }").contains("WARNING")
