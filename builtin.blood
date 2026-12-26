@@ -198,7 +198,7 @@ priv fn vec_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64
         for i in 1..std.num.max(len, 1) {
             let j = i
             while j > 0 {
-                let after = if f == "sort" { order(me.kids[j - 1], me.kids[j]) > 0 } else { apply(g, mut m, args[0], [me.kids[j - 1].clone(), me.kids[j].clone()], line)?.s == "Greater" }
+                let after = if f == "sort" { rank(g, me.kids[j - 1], me.kids[j], line)? > 0 } else { apply(g, mut m, args[0], [me.kids[j - 1].clone(), me.kids[j].clone()], line)?.s == "Greater" }
                 if !after { break }
                 let t = me.kids[j].clone()
                 me.kids[j] = me.kids[j - 1].clone()
