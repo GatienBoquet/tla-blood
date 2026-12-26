@@ -1,0 +1,104 @@
+namespace tla_blood
+
+/// What the search saw of one `tla-any` name.
+pub struct Heard {
+    /// The node that lists its answers.
+    pub list: u64
+    /// The latest definition that it replaces, or 0.
+    pub hides: u64 = 0
+    /// The arguments of the first calls. `None` is one that could not be read.
+    args: Vec<Option<V>> = []
+    pub varied: bool = false
+}
+
+/// Records a call to the outside name `name`. It changes nothing that the run can see.
+fn M.hear(mut m: M, g: Prog, name: str, list: u64, args: Vec<u64>, env: u64) {
+    if m.peeking { return }
+    let at = m.heard.len()
+    for i in 0..m.heard.len() { if m.heard[i].list == list { at = i } }
+    if at == m.heard.len() { m.heard.push(Heard { list }) }
+    if m.heard[at].hides == 0 { m.heard[at].hides = replaced(g, m.ns, name) }
+    if m.heard[at].varied || args.len() == 0 || g.nodes[list].kids.len() != 1 || only_unit(g, list) { return }
+    let .Some(now) = m.peek_args(g, args, env) else { return }
+    for i in 0..now.len() {
+        if i >= m.heard[at].args.len() {
+            m.heard[at].args.push(now[i].clone())
+        } else if now[i] is .Some(new) {
+            if m.heard[at].args[i] is .Some(old) {
+                if !same(old, new) { m.heard[at].varied = true }
+            } else {
+                m.heard[at].args[i] = .Some(new.clone())
+            }
+        }
+    }
+    if m.heard[at].varied { m.heard[at].args.clear() }
+}
+
+/// Whether the one answer at `list` is `()`, which can't mislead the caller.
+priv fn only_unit(g: Prog, list: u64) -> bool { g.nodes[list].kids.len() == 1 && g.nodes[g.nodes[list].kids[0]].k == K.Unit }
+
+/// The definition that a `tla-any` for `name` replaces inside namespace `ns`, or 0.
+priv fn replaced(g: Prog, ns: str, name: str) -> u64 {
+    if g.broken.contains("$ns.$name") || g.broken.contains(name) { return std.u64.MAX }
+    resolve(g, ns, name) ?? 0
+}
+
+/// The values of the arguments `list`, or `None` when the program would not get to the call.
+/// A second machine reads them. It borrows the variables, and `peeking` keeps it from changing them.
+priv fn M.peek_args(mut m: M, g: Prog, list: Vec<u64>, env: u64) -> Option<Vec<Option<V>>> {
+    let top = m.scopes.len()
+    let p = M { val: unit(), depth: m.depth, ns: m.ns.clone(), peeking: true, scopes: std.mem.take(mut m.scopes) }
+    let out: Vec<Option<V>> = []
+    let reached = true
+    for n in list {
+        p.steps = 0
+        let got: Result<V, Fault> = try eval(g, mut p, n, env)
+        p.shut(top)
+        match got {
+            .Ok(v) => out.push(.Some(v.clone()))
+            .Err(e) => {
+                if e.why != Why.Unsupported { reached = false }
+                out.push(.None)
+            }
+        }
+        if !reached { break }
+    }
+    m.scopes = std.mem.take(mut p.scopes)
+    if reached { .Some(out) } else { .None }
+}
+
+/// Whether a peeking machine may evaluate the node `n`: nothing that writes, loops or runs a function.
+fn may_peek(g: Prog, n: u64) -> bool {
+    match g.nodes[n].k {
+        .Nil | .Unit | .Int | .Str | .Bool | .Id | .Member | .Mut | .Dot | .Tup | .Rec | .Un | .Bin | .Ask => true
+        .Arr => g.nodes[n].b == 0
+        .Index => g.nodes[g.nodes[n].b].k != K.Range || g.nodes[g.nodes[n].b].n == 0
+        .Call => {
+            let f = g.nodes[n].a
+            if g.nodes[f].k != K.Member { return false }
+            let s = g.nodes[f].s.clone()
+            s == "len" || s == "is_empty" || s == "clone" || s == "view_of" || s == "as_str" || s == "view_range" || s == "slice" || (s.starts_with("to_") && is_int(s[3..]))
+        }
+        _ => false
+    }
+}
+
+/// One line for each `tla-any` that may hide a bug. `own` is the last built-in node, and `done`
+/// means that the search saw every state.
+fn notes(g: Prog, m: M, own: u64, done: bool) -> str {
+    let out = ""
+    let hidden: Vec<str> = []
+    for name in g.any.keys_view() {
+        let list = g.any.lookup(name) ?? 0
+        let called = false
+        for h in m.heard {
+            if h.list != list { continue }
+            called = true
+            if h.hides > own { hidden.push(name.clone()) }
+            if h.varied { out.push("note: $name was called with different arguments, but its one tla-any answer can't depend on them\n") }
+        }
+        if done && !called && !only_unit(g, list) { out.push("note: tla-any $name was never called by init, an action or a rule\n") }
+    }
+    if hidden.len() > 0 { out.push("note: tla-any replaces code in these files, so it was not checked: ${std.text.join(hidden, ", ")}\n") }
+    out
+}
