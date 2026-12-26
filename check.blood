@@ -2,7 +2,6 @@ namespace tla_blood
 
 pub struct Config {
     pub deadlock: bool = false
-    pub strict: bool = false
     pub max_states: u64 = 1000000
 }
 
@@ -12,390 +11,240 @@ pub struct Outcome {
     pub text: str
 }
 
-/// One exported function the checker calls.
+/// A function of the model.
 struct Entry {
     name: str
     f: u64
-    /// Encoded argument lists.
-    calls: Vec<str>
-    params: u64
-    /// It may assign to state, judging by its source.
-    writes: bool
-    threw: u64
-}
-
-/// A top-level variable that is part of the state.
-struct Slot {
-    name: str
-    at: u64
-    is_const: bool
+    calls: Vec<Vec<V>>
+    rule: bool
 }
 
 struct Found {
-    state: str
+    state: V
     from: u64
     how: str
     depth: u64
 }
 
-const MUTATORS: str = "push pop shift unshift splice sort reverse set add delete clear"
-const FRESH: str = "filter map slice concat toSorted toReversed keys values entries split from flatMap"
+/// Definitions of `std` that code under test often names.
+const PRELUDE: str = "namespace std\npub struct NotFound {}\npub struct Overflow {}\npub struct Malformed {}\nnamespace std.os\npub struct Errno { code: i32 }\npub const EINTR: i32 = 4\npub const EAGAIN: i32 = 11\nnamespace std.sys\npub struct Token { raw: u64 }\npub struct PollEvent { token: Token, readable: bool = false, writable: bool = false, hangup: bool = false, error: bool = false }\npub struct SpawnStatus { value: i32 }\npub struct IoError { path: str = \"\", kind: str = \"\" }\n"
 
-priv fn listed(words: str, w: str) -> bool {
-    for x in words.split(" ") {
-        if x == w { return true }
-    }
-    false
-}
-
-/// Whether `f`, or a top-level function it names, may assign to state. It errs towards yes.
-priv fn may_write(p: Prog, funcs: Map<str, u64>, globals: Vec<str>, f: u64, mut done: Set<u64>) -> bool {
-    if !done.insert(f) { return false }
-    let nodes: Vec<u64> = []
-    collect(p, f, mut nodes)
-    // Names declared inside, and whether each one only ever holds a new object.
-    let locals: Map<str, bool> = Map.new()
-    for n in nodes {
-        let k = p.nodes[n].k
-        if k == K.Decl || k == K.Param || k == K.ForOf || k == K.Try || k == K.Func {
-            let names: Vec<str> = []
-            if k == K.Func {
-                names.push(p.nodes[n].s.clone())
-            } else {
-                let pat: Vec<u64> = []
-                collect(p, if k == K.Try { p.nodes[n].b } else { p.nodes[n].a }, mut pat)
-                for q in pat {
-                    if p.nodes[q].k == K.Id { names.push(p.nodes[q].s.clone()) }
-                }
-            }
-            let fresh = k == K.Decl && names.len() == 1 && is_fresh(p, p.nodes[n].b)
-            for name in names {
-                let was = locals.lookup(name) ?? true
-                locals.insert(name.clone(), fresh && was)
-            }
+/// Checks the last file. The files before it are the code it calls.
+pub fn check(files: Vec<(str, str)>, cfg: Config) -> Outcome {
+    let out = "Checking ${if files.len() > 0 { files[files.len() - 1].0.clone() } else { "nothing" }}\n"
+    try { explore(files, cfg, mut out)? } catch {
+        e => {
+            out.push("STOPPED  ${e.msg}\n")
+            Outcome { status: 1, text: out.clone() }
         }
     }
-    for n in nodes {
-        let k = p.nodes[n].k
-        if k == K.Id {
-            if funcs.lookup(p.nodes[n].s) is .Some(g) {
-                if may_write(p, funcs, globals, g, mut done) { return true }
-            }
-        }
-        let target: u64 = 0
-        if k == K.Assign || k == K.Upd || (k == K.Un && p.nodes[n].s == "delete") { target = p.nodes[n].a }
-        if k == K.Call {
-            let c = p.nodes[n].a
-            if p.nodes[c].k == K.Member {
-                if listed(MUTATORS, p.nodes[c].s) { target = c }
-                if p.nodes[c].s == "assign" && !(p.nodes[n].kids.len() > 0 && p.nodes[p.nodes[n].kids[0]].k == K.Obj) { return true }
-            }
-        }
-        if target != 0 {
-            let direct = p.nodes[target].k == K.Id
-            let root = if direct { target } else { p.nodes[target].a }
-            if !(p.nodes[root].k == K.Id) { return true }
-            let name = p.nodes[root].s.clone()
-            if globals.contains(name) { return true }
-            let own = locals.lookup(name)
-            if own is .None { return true }
-            if !direct && !(own ?? false) { return true }
-            // A fresh name that is assigned again may stop being fresh.
-            if direct && k == K.Assign && !is_fresh(p, p.nodes[n].b) && (own ?? false) { return true }
-        }
-    }
-    false
 }
 
-priv fn is_fresh(p: Prog, e: u64) -> bool {
-    let k = p.nodes[e].k
-    if k == K.Call && p.nodes[p.nodes[e].a].k == K.Member { return listed(FRESH, p.nodes[p.nodes[e].a].s) }
-    e == 0 || k == K.Arr || k == K.Obj || k == K.New || k == K.Num || k == K.Str || k == K.Bool
-        || k == K.Null || k == K.Undef || k == K.Bin || k == K.Un
-}
-
-priv fn collect(p: Prog, n: u64, mut out: Vec<u64>) {
-    if n == 0 { return }
-    out.push(n)
-    collect(p, p.nodes[n].a, mut out)
-    collect(p, p.nodes[n].b, mut out)
-    collect(p, p.nodes[n].c, mut out)
-    for k in p.nodes[n].kids { collect(p, k, mut out) }
-}
-
-/// Runs the file's top level. `picks` gives a value to each `let` in `free`.
-priv fn start(p: Prog, free: Vec<u64>, picks: str) -> M fails { Fault } {
-    let m = M.new()
-    hoist(p, mut m, p.top, 0)
-    let at: u64 = 0
-    for s in p.top {
-        if p.nodes[s].k == K.Var {
-            for d in p.nodes[s].kids {
-                let v = V.Undef
-                if free.contains(d) {
-                    let seen: Vec<u64> = []
-                    v = decode(mut m, picks, mut at, mut seen)
-                } else if p.nodes[d].b != 0 {
-                    v = eval(p, mut m, p.nodes[d].b, 0)?
-                }
-                bind_pat(p, mut m, p.nodes[d].a, move v, 0, p.nodes[s].s == "const")?
-            }
-        } else {
-            exec(p, mut m, s, 0)?
-        }
-    }
-    m
-}
-
-priv fn save(m: M, slots: Vec<Slot>) -> str fails { Fault } {
-    let out = ""
-    let seen: Vec<u64> = []
-    for s in slots { encode(m, m.scopes[0].vals[s.at], mut seen, mut out)? }
-    out
-}
-
-/// Puts the program in `state`, with nothing left over from the last call.
-priv fn restore(mut m: M, slots: Vec<Slot>, state: str) {
-    m.heap.clear()
-    while m.scopes.len() > 1 { m.scopes.pop() ?? break }
-    m.ret = .Undef
-    m.steps = 0
-    m.depth = 0
-    let i: u64 = 0
-    let seen: Vec<u64> = []
-    for s in slots {
-        let v = decode(mut m, state, mut i, mut seen)
-        m.scopes[0].vals[s.at] = move v
-    }
-}
-
-priv fn read_args(mut m: M, e: Entry, call_code: str) -> Vec<V> {
-    let out: Vec<V> = []
-    let i: u64 = 0
-    let seen: Vec<u64> = []
-    for _ in 0..e.params { out.push(decode(mut m, call_code, mut i, mut seen)) }
-    out
-}
-
-priv fn call_text(e: Entry, call_code: str) -> str {
-    let m = M.new()
-    let parts: Vec<str> = []
-    for v in read_args(mut m, e, call_code) { parts.push(show(m, v, 0)) }
-    "${e.name}(${std.text.join(parts, ", ")})"
-}
-
-/// The numbered steps from the start to `last`.
-priv fn trace(mut m: M, slots: Vec<Slot>, found: Vec<Found>, last: u64) -> str fails { Fault } {
-    let path: Vec<u64> = []
-    let i = last
-    while true {
-        path.push(i)
-        if found[i].from == i { break }
-        i = found[i].from
-    }
+/// The numbered steps from the start to `last`, with the fields each one changes.
+priv fn trace(g: Prog, found: Vec<Found>, last: u64, more: Option<(str, V)>) -> str {
+    let path: Vec<u64> = [last]
+    while found[path[path.len() - 1]].from != path[path.len() - 1] { path.push(found[path[path.len() - 1]].from) }
     path.reverse()
-    let rows: Vec<Vec<str>> = []
-    for at in path {
-        restore(mut m, slots, found[at].state)
-        let row: Vec<str> = []
-        for s in slots { row.push(show(m, m.scopes[0].vals[s.at], 0)) }
-        rows.push(move row)
-    }
+    let rows: Vec<(str, V)> = []
+    for i in path { rows.push((found[i].how.clone(), found[i].state.clone())) }
+    if more is .Some(x) { rows.push((x.0.clone(), x.1.clone())) }
     let out = ""
-    for n in 0..path.len() {
-        out.push("  ${n + 1}. ${found[path[n]].how}\n")
-        for j in 0..slots.len() {
-            // A `const` object that never changes on the way says nothing about the failure.
-            let moved = !slots[j].is_const
-            for r in rows {
-                if r[j] != rows[0][j] { moved = true }
-            }
-            if moved { out.push("       ${slots[j].name} = ${rows[n][j]}\n") }
+    for i in 0..rows.len() {
+        out.push("  ${i + 1}. ${rows[i].0}\n")
+        let v = rows[i].1.clone()
+        if v.k != VK.Rec {
+            out.push("       ${show(g, v)}\n")
+            continue
+        }
+        if i == 0 {
+            let d = g.defs.lookup(v.s) ?? 0
+            for j in 0..v.kids.len() { out.push("       ${g.nodes[g.nodes[d].kids[j]].s} = ${show(g, v.kids[j])}\n") }
+        } else {
+            changes(g, rows[i - 1].1, v, "", mut out)
         }
     }
     out
 }
 
-priv fn stopped(move out: str, e: Fault) -> Outcome {
-    out.push("STOPPED  ${e.msg}\n")
-    Outcome { status: 1, text: out }
-}
-
-/// Checks one file: every exported function, with every argument, in every state it can reach.
-pub fn check(src: str, file: str, cfg: Config) -> Outcome {
-    let out = "Checking $file\n"
-    try {
-        explore(src, cfg, mut out)?
-    } catch {
-        e => stopped(out.clone(), e)
+/// One line for each part of `b` that differs from `a`, by its path.
+priv fn changes(g: Prog, a: V, b: V, path: str, mut out: str) {
+    if same(a, b) { return }
+    if a.k == b.k && a.s == b.s && a.kids.len() == b.kids.len() && (b.k == VK.Rec || b.k == VK.Vec) {
+        let d = g.defs.lookup(b.s) ?? 0
+        for i in 0..b.kids.len() {
+            let name = if b.k == VK.Vec { "$path[$i]" } else if path == "" { g.nodes[g.nodes[d].kids[i]].s.clone() } else { "$path.${g.nodes[g.nodes[d].kids[i]].s}" }
+            changes(g, a.kids[i], b.kids[i], name, mut out)
+        }
+        return
     }
+    out.push("       $path = ${show(g, b)}\n")
 }
 
-priv fn explore(src: str, cfg: Config, mut out: str) -> Outcome fails { Fault } {
-    let p = parse(src)?
-    let free: Vec<u64> = []
-    let choices: Vec<Vec<str>> = []
-    for s in p.top {
-        if p.nodes[s].k == K.Var && p.nodes[s].s != "const" {
-            for d in p.nodes[s].kids {
-                if p.nodes[d].b == 0 && p.nodes[d].c != 0 {
-                    free.push(d)
-                    choices.push(domain(p, p.nodes[d].c, 0) catch { e => {
-                        fail unsupported(p.nodes[d].line, "this `let` has no value, and ${e.msg}")
-                    } })
-                }
-            }
+priv fn call_text(g: Prog, e: Entry, args: Vec<V>, told: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for a in args { parts.push(show(g, a)) }
+    let s = "${last_of(e.name)}(${std.text.join(parts, ", ")})"
+    if told.len() > 0 { s.push("  with ${std.text.join(told, ", ")}") }
+    s
+}
+
+/// Moves to the next set of answers for the outside calls, or returns false after the last one.
+priv fn next_picks(mut m: M) -> bool {
+    while m.picks.len() > m.counts.len() { let _ = m.picks.pop() ?? 0 }
+    while m.picks.len() > 0 {
+        let i = m.picks.len() - 1
+        if m.picks[i] + 1 < m.counts[i] {
+            m.picks[i] += 1
+            return true
+        }
+        let _ = m.picks.pop() ?? 0
+    }
+    false
+}
+
+priv fn explore(files: Vec<(str, str)>, cfg: Config, mut out: str) -> Outcome fails { Fault } {
+    let g = add_file(Prog.new(), PRELUDE, "prelude")?
+    for f in files { g = add_file(move g, f.1, f.0)? }
+    let init: u64 = 0
+    for d in g.model { if g.nodes[d].k == K.Fn && last_of(g.nodes[d].s) == "init" { init = d } }
+    if init == 0 {
+        for k in g.broken.keys_view() { fail Fault { why: .Unsupported, msg: "`$k` could not be read: ${g.broken.lookup(k) ?? ""}" } }
+        fail Fault { why: .Unsupported, msg: "the last file has no `init() -> State`. See the README for how to write a model" }
+    }
+    // A broken definition in the model itself is never ignored.
+    for k in g.broken.keys_view() {
+        if k.starts_with("${g.nodes[init].ns}.") && (g.broken.lookup(k) ?? "").starts_with(files[files.len() - 1].0) {
+            fail Fault { why: .Unsupported, msg: "`$k` could not be read: ${g.broken.lookup(k) ?? ""}" }
         }
     }
-    let starts = cross(choices)?
-    let slots: Vec<Slot> = []
-    let entries: Vec<Entry> = []
+    let skipped: u64 = 0
+    let entries = find_entries(g, init, mut skipped, mut out)?
+    if entries.len() == 0 { fail Fault { why: .Unsupported, msg: "the model has no action or rule to check" } }
+    let m = M.new()
     let found: Vec<Found> = []
     let known: Map<str, u64> = Map.new()
-    let skipped: u64 = 0
-    let m = M.new()
-    for picks in starts {
-        m = start(p, free, picks) catch {
-            Fault { kind, msg } if kind != 2 => fail Fault { kind: 2, msg: "the file throws while it loads: $msg" }
-            _ => ?
-        }
-        if slots.len() == 0 && entries.len() == 0 {
-            slots = find_slots(m)?
-            entries = find_entries(p, m, mut skipped, mut out)?
-        }
-        let state = save(m, slots)?
-        if !known.contains(state) {
-            known.insert(state.clone(), found.len())
-            found.push(Found { state, from: found.len(), how: "start", depth: 1 })
+    for args in cross(lists(g, init, 0)?)? {
+        while true {
+            m.reset()
+            let outs: Vec<V> = []
+            let s = invoke(g, mut m, init, args, 0xffff_ffff, mut outs) catch { e => fail Fault { why: e.why, msg: "init: ${e.msg}" } }
+            let key = ""
+            code(s, mut key)
+            if !known.contains(key) {
+                known.insert(key, found.len())
+                found.push(Found { state: s, from: found.len(), how: "init", depth: 1 })
+            }
+            if !next_picks(mut m) { break }
         }
     }
-    if entries.len() == 0 { fail Fault { kind: 2, msg: "there is no exported function to check" } }
-    summary(slots, entries, mut out)
-
     let next: u64 = 0
     let steps: u64 = 0
+    let ran: Set<u64> = Set.new()
+    let failures: Set<str> = Set.new()
     while next < found.len() {
-        if found.len() > cfg.max_states {
-            fail Fault { kind: 2, msg: "found more than ${cfg.max_states} states, so the search is incomplete" }
-        }
-        let state = found[next].state.clone()
+        if found.len() > cfg.max_states { fail Fault { why: .Unsupported, msg: "found more than ${cfg.max_states} states, so the search is incomplete" } }
         let moved = false
-        // Rules first, so a broken state is reported before anything runs from it.
         for pass in 0..2 {
             for e in 0..entries.len() {
-                if entries[e].writes != (pass == 1) { continue }
+                if entries[e].rule != (pass == 0) { continue }
                 for c in 0..entries[e].calls.len() {
-                    let args_code = entries[e].calls[c].clone()
-                    restore(mut m, slots, state)
-                    let argv = read_args(mut m, entries[e], args_code)
-                    let got = try call(p, mut m, .Fn(entries[e].f, 0), argv, entries[e].name)
-                    let why = ""
-                    match got {
-                        .Err(x) => {
-                            if x.kind == 2 { fail Fault { kind: 2, msg: "in ${call_text(entries[e], args_code)}: ${x.msg}" } }
-                            if x.kind == 1 || cfg.strict {
-                                why = "throws: ${x.msg}"
-                            } else {
-                                entries[e].threw += 1
-                            }
-                        }
-                        .Ok(v) => {
-                            if v is .Bool(b) && entries[e].params == 0 {
-                                // Judged by its source it may write. If it did, or if it said no, its role is unclear.
-                                if entries[e].writes && (!b || save(m, slots)? != state) {
-                                    fail Fault { kind: 2, msg: "${entries[e].name} returns a boolean and assigns to a variable, so it could be an action or an invariant. Split it in two" }
+                    m.picks.clear()
+                    while true {
+                        m.reset()
+                        let args: Vec<V> = [found[next].state.clone()]
+                        for a in entries[e].calls[c] { args.push(a.clone()) }
+                        let outs: Vec<V> = []
+                        let got: Result<V, Fault> = try invoke(g, mut m, entries[e].f, args, 0xffff_ffff, mut outs)
+                        let how = call_text(g, entries[e], entries[e].calls[c], m.told)
+                        let why = ""
+                        match got {
+                            .Ok(v) => if entries[e].rule && v.n == 0 { why = "returned false" }
+                            .Err(x) => {
+                                if x.why == Why.Raised { failures.insert("${last_of(entries[e].name)} fails with ${show(g, m.val)}") }
+                                if x.why == Why.Trap { why = "traps: ${x.msg}" } else if x.why != Why.Raised {
+                                    fail Fault { why: x.why, msg: "in $how: ${x.msg}" }
                                 }
-                                if !b { why = "returned false" }
                             }
                         }
-                    }
-                    if why.len() > 0 {
-                        out.push("FAIL  ${call_text(entries[e], args_code)} $why\n\n")
-                        out.push(trace(mut m, slots, found, next)?)
-                        out.push("\nThe last state is where it fails. ${found.len()} states found before stopping.\n")
-                        return Outcome { status: 12, text: out.clone() }
-                    }
-                    let after = save(m, slots)?
-                    if after == state { continue }
-                    if !entries[e].writes {
-                        fail Fault { kind: 2, msg: "${entries[e].name} changed the state, but looked like a rule. Please report this" }
-                    }
-                    moved = true
-                    steps += 1
-                    if !known.contains(after) {
-                        known.insert(after.clone(), found.len())
-                        found.push(Found { state: after, from: next, how: call_text(entries[e], args_code), depth: found[next].depth + 1 })
+                        if why != "" {
+                            out.push("FAIL  $how $why\n\n${trace(g, found, next, .None)}")
+                            out.push("\nThe last state is where it fails. ${found.len()} states found before stopping.\n")
+                            return Outcome { status: 12, text: out.clone() }
+                        }
+                        if !entries[e].rule && outs.len() > 0 {
+                            let after = outs[0].clone()
+                            if !same(after, found[next].state) {
+                                moved = true
+                                steps += 1
+                                ran.insert(e)
+                                let key = ""
+                                code(after, mut key)
+                                if !known.contains(key) {
+                                    known.insert(key, found.len())
+                                    found.push(Found { state: after, from: next, how, depth: found[next].depth + 1 })
+                                }
+                            }
+                        }
+                        if !next_picks(mut m) { break }
                     }
                 }
             }
         }
         if cfg.deadlock && !moved {
-            out.push("FAIL  deadlock: no action can run in the last state\n\n")
-            out.push(trace(mut m, slots, found, next)?)
+            out.push("FAIL  deadlock: no action changes the last state\n\n${trace(g, found, next, .None)}")
             return Outcome { status: 11, text: out.clone() }
         }
         next += 1
     }
-    for e in entries {
-        if e.threw > 0 { out.push("note: ${e.name} threw its own error in ${e.threw} calls. Pass -strictThrows to fail on that\n") }
+    for e in 0..entries.len() {
+        if !entries[e].rule && !ran.contains(e) { out.push("note: ${last_of(entries[e].name)} never changed any state\n") }
     }
+    for f in failures.items_view() { out.push("note: $f in some state\n") }
+    if skipped > 0 { out.push("note: $skipped functions were skipped, so this run says nothing about them\n") }
     let depth: u64 = 0
     for f in found { depth = std.num.max(depth, f.depth) }
-    if skipped > 0 { out.push("note: $skipped exported functions were skipped, so this run says nothing about them\n") }
     out.push("PASS  ${found.len()} states, $steps steps, depth $depth\n")
     Outcome { status: 0, text: out.clone() }
 }
 
-/// Every `let`, and every `const` that holds an object, since its contents can change.
-priv fn find_slots(m: M) -> Vec<Slot> fails { Fault } {
-    let out: Vec<Slot> = []
-    for i in 0..m.scopes[0].names.len() {
-        let name = m.scopes[0].names[i].clone()
-        let v = m.scopes[0].vals[i].clone()
-        if v is .Fn(_, env) {
-            if env != 0 { fail Fault { kind: 2, msg: "`$name` is a function that closes over local variables, which is not supported" } }
-            if !m.scopes[0].consts[i] { fail Fault { kind: 2, msg: "`$name` is a `let` that holds a function, which is not supported" } }
-            continue
-        }
-        if !m.scopes[0].consts[i] || v is .Ref(_) { out.push(Slot { name, at: i, is_const: m.scopes[0].consts[i] }) }
+/// The values each parameter from `from` on can take.
+priv fn lists(g: Prog, f: u64, from: u64) -> Vec<Vec<V>> fails { Fault } {
+    let out: Vec<Vec<V>> = []
+    for i in from..std.num.max(from, g.nodes[f].kids.len()) {
+        let q = g.nodes[f].kids[i]
+        out.push(domain(g, g.nodes[q].c, 0) catch {
+            e => fail Fault { why: e.why, msg: "parameter ${g.nodes[q].s}: ${e.msg}" }
+        })
     }
     out
 }
 
-priv fn find_entries(p: Prog, m: M, mut skipped: u64, mut out: str) -> Vec<Entry> fails { Fault } {
-    let funcs: Map<str, u64> = Map.new()
-    let globals = m.scopes[0].names.clone()
-    for i in 0..globals.len() {
-        if m.scopes[0].vals[i] is .Fn(f, _) { funcs.insert(globals[i].clone(), f) }
-    }
+priv fn find_entries(g: Prog, init: u64, mut skipped: u64, mut out: str) -> Vec<Entry> fails { Fault } {
+    let state = g.nodes[g.nodes[init].c].s.clone()
+    if state == "" { fail unsupported(g.nodes[init].line, "`init` must return the state") }
     let list: Vec<Entry> = []
-    for name in p.exports {
-        if funcs.lookup(name) is .Some(f) {
-            let calls = arg_lists(p, f) catch {
-                Fault { kind, msg } if kind == 4 => {
-                    out.push("  skipped     $name: $msg\n")
-                    skipped += 1
-                    continue
-                }
-                _ => ?
-            }
-            let done: Set<u64> = Set.new()
-            let writes = may_write(p, funcs, globals, f, mut done)
-            list.push(Entry { name: name.clone(), f, calls, params: p.nodes[f].kids.len(), writes, threw: 0 })
-        }
-    }
-    list
-}
-
-priv fn summary(slots: Vec<Slot>, entries: Vec<Entry>, mut out: str) {
-    let names: Vec<str> = []
-    for s in slots { names.push(s.name.clone()) }
-    out.push("  state       ${std.text.join(names, ", ")}\n")
     let acts: Vec<str> = []
     let rules: Vec<str> = []
-    for e in entries {
-        if e.writes { acts.push("${e.name} (${e.calls.len()})") } else { rules.push(e.name.clone()) }
+    for d in g.model {
+        if g.nodes[d].k != K.Fn || g.nodes[d].n != 1 || d == init || g.nodes[d].kids.len() == 0 { continue }
+        let q = g.nodes[d].kids[0]
+        if g.nodes[g.nodes[q].c].s != state { continue }
+        let act = g.nodes[q].n == 1
+        let rule = !act && g.nodes[g.nodes[d].c].s == "bool" && g.nodes[d].kids.len() == 1
+        if !act && !rule { continue }
+        let short = last_of(g.nodes[d].s)
+        let calls = try { cross(lists(g, d, 1)?)? } catch {
+            e => {
+                if e.why != Why.Unlisted { fail Fault { why: e.why, msg: e.msg } }
+                out.push("  skipped     $short: ${e.msg}\n")
+                skipped += 1
+                continue
+            }
+        }
+        if act { acts.push("$short (${calls.len()})") } else { rules.push(short) }
+        list.push(Entry { name: g.nodes[d].s.clone(), f: d, calls, rule })
     }
     out.push("  actions     ${std.text.join(acts, ", ")}\n")
-    out.push("  rules       ${if rules.len() > 0 { std.text.join(rules, ", ") } else { "none: only crashes can fail this run" }}\n\n")
+    out.push("  rules       ${if rules.len() > 0 { std.text.join(rules, ", ") } else { "none: only traps can fail this run" }}\n\n")
+    list
 }

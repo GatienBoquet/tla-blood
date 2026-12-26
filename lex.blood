@@ -1,19 +1,31 @@
 namespace tla_blood
 
-/// What stops a run. `kind` 0: the program threw its own error. 1: a runtime TypeError,
-/// RangeError or ReferenceError. 2: code this checker does not support, which is never a pass.
-pub struct Fault {
-    pub kind: u8
-    pub msg: str
+/// What ends an evaluation early.
+@derive(Copy, Eq)
+pub enum Why {
+    /// The program raised a declared failure. Its value is in `M.val`.
+    Raised
+    /// A runtime trap: overflow, bounds, a failed assert or contract.
+    Trap
+    /// Code this checker can't run. Never a pass.
+    Unsupported
+    Break
+    Continue
+    Return
+    /// A type whose values can't be listed.
+    Unlisted
 }
 
-pub fn unsupported(line: u64, what: str) -> Fault {
-    Fault { kind: 2, msg: "line $line: $what" }
+pub struct Fault {
+    pub why: Why
+    pub msg: str = ""
 }
+
+pub fn unsupported(line: u64, what: str) -> Fault { Fault { why: .Unsupported, msg: "line $line: $what" } }
 
 @derive(Copy, Eq)
 pub enum T {
-    Num
+    Int
     Str
     Id
     Op
@@ -26,178 +38,245 @@ pub struct Tok {
     pub line: u64
     /// A line break comes before this token.
     pub nl: bool
+    /// White space comes right after it.
+    pub gap: bool = false
+    /// An integer's bits. Its type suffix, if any, is in `s`.
+    pub n: u64 = 0
+}
+
+/// A `// tla-any NAME = VALUE | VALUE` line: what an outside call may answer.
+pub struct Any {
+    pub name: str
+    pub text: str
+    pub line: u64
+}
+
+priv struct Lexer {
+    src: str
+    i: u64 = 0
+    line: u64 = 1
+    nl: bool = true
+    out: Vec<Tok> = []
+    any: Vec<Any> = []
 }
 
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 priv fn is_word(c: u8) -> bool {
-    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 128
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
 }
 
-const OPS: str = "=== !== **= ... &&= ||= ??= => == != <= >= && || ?? ?. ++ -- += -= *= /= %= **"
+const OPS: str = "<<= >>= ..= -> => == != <= >= && || ?? += -= *= /= %= |= &= ^= << .."
 
-priv fn op_at(src: str, i: u64, ops: Vec<str>) -> str from {} {
-    for op in ops {
-        if i + op.len() <= src.len() {
-            let same = true
-            for k in 0..op.len() {
-                if src.byte(i + k) != op.byte(k) { same = false }
-            }
-            if same { return op.clone() }
-        }
-    }
-    src[i..i + 1].clone()
+pub fn lex(src: str) -> (Vec<Tok>, Vec<Any>) fails { Fault } {
+    let l = Lexer { src: src.clone() }
+    scan(mut l, src.len())?
+    let line = l.line
+    l.out.push(Tok { t: .End, s: "end of file", line, nl: true })
+    (l.out, l.any)
 }
 
-/// Splits TypeScript source into tokens.
-pub fn lex(src: str) -> Vec<Tok> fails { Fault } {
-    let out: Vec<Tok> = []
-    let ops = OPS.split(" ")
-    let line: u64 = 1
-    lex_range(src, 0, src.len(), ops, mut line, mut out)?
-    out.push(Tok { t: .End, s: "end of file", line, nl: true })
-    out
+priv fn peek(l: Lexer, off: u64) -> u8 {
+    if l.i + off < l.src.len() { l.src.byte(l.i + off) } else { 0 }
 }
 
-const TAGS: str = "@always @eventually @leadsTo @fair @view @symmetric @refines @throws @constraint"
-
-priv fn comment_ok(text: str, line: u64) fails { Fault } {
-    for tag in TAGS.split(" ") {
-        if text.contains(tag) {
-            fail unsupported(line, "the $tag tag is not supported yet")
-        }
-    }
+priv fn put(mut l: Lexer, t: T, move s: str, n: u64) {
+    let c = peek(l, 0)
+    let gap = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+    l.out.push(Tok { t, s: move s, line: l.line, nl: l.nl, gap, n })
+    l.nl = false
 }
 
-priv fn push_op(mut out: Vec<Tok>, s: str, line: u64, nl: bool) {
-    out.push(Tok { t: .Op, s: s.clone(), line, nl })
-}
+priv fn cut(l: Lexer, from: u64, to: u64) -> str from {} { l.src[from..to].clone() }
 
-priv fn lex_range(src: str, from: u64, to: u64, ops: Vec<str>, mut line: u64, mut out: Vec<Tok>) fails { Fault } {
-    let i: u64 = from
-    let nl = false
-    while i < to {
-        let c = src.byte(i)
+priv fn scan(mut l: Lexer, to: u64) fails { Fault } {
+    while l.i < to {
+        let c = peek(l, 0)
         if c == '\n' {
-            line += 1
-            nl = true
-            i += 1
+            l.line += 1
+            l.nl = true
+            l.i += 1
             continue
         }
         if c == ' ' || c == '\t' || c == '\r' {
-            i += 1
+            l.i += 1
             continue
         }
-        if c == '/' && i + 1 < to && src.byte(i + 1) == '/' {
-            let start = i
-            while i < to && src.byte(i) != '\n' { i += 1 }
-            comment_ok(src[start..i], line)?
-            continue
-        }
-        if c == '/' && i + 1 < to && src.byte(i + 1) == '*' {
-            let start = i
-            let at = line
-            i += 2
-            while i + 1 < to && !(src.byte(i) == '*' && src.byte(i + 1) == '/') {
-                if src.byte(i) == '\n' {
-                    line += 1
-                    nl = true
-                }
-                i += 1
+        if c == '/' && peek(l, 1) == '/' {
+            let from = l.i
+            while l.i < to && peek(l, 0) != '\n' { l.i += 1 }
+            let text = cut(l, from, l.i)
+            if text.starts_with("// tla-any ") {
+                let at = text.find(" = ") catch { _ => fail unsupported(l.line, "write `// tla-any NAME = VALUE | VALUE`") }
+                l.any.push(Any { name: text[11..at].trim().clone(), text: text[at + 3..].clone(), line: l.line })
             }
-            if i + 1 >= to { fail unsupported(at, "this comment never ends") }
-            i += 2
-            comment_ok(src[start..i], at)?
             continue
         }
         if is_digit(c) {
-            let start = i
-            while i < to && (is_word(src.byte(i)) || src.byte(i) == '.') { i += 1 }
-            out.push(Tok { t: .Num, s: src[start..i].clone().replace("_", "").clone(), line, nl })
-            nl = false
+            number_tok(mut l)?
+            continue
+        }
+        if c == 'r' && (peek(l, 1) == '"' || (peek(l, 1) == '#' && peek(l, 2) == '"')) {
+            let hash = peek(l, 1) == '#'
+            l.i += if hash { 3 } else { 2 }
+            let from = l.i
+            while l.i < to && !(peek(l, 0) == '"' && (!hash || peek(l, 1) == '#')) {
+                if peek(l, 0) == '\n' { l.line += 1 }
+                l.i += 1
+            }
+            let s = cut(l, from, l.i)
+            l.i += if hash { 2 } else { 1 }
+            put(mut l, .Str, s, 0)
+            continue
+        }
+        if c == 'b' && peek(l, 1) == '"' {
+            // Bytes become an array of integers.
+            l.i += 1
+            let s = quoted(mut l, to, false)?
+            put(mut l, .Op, "[", 0)
+            for k in 0..s.len() {
+                put(mut l, .Int, "u8", s.byte(k).to_u64())
+                put(mut l, .Op, ",", 0)
+            }
+            put(mut l, .Op, "]", 0)
             continue
         }
         if is_word(c) {
-            let start = i
-            while i < to && is_word(src.byte(i)) { i += 1 }
-            out.push(Tok { t: .Id, s: src[start..i].clone(), line, nl })
-            nl = false
+            if c == 'r' && peek(l, 1) == '#' { l.i += 2 }
+            let from = l.i
+            while l.i < to && is_word(peek(l, 0)) { l.i += 1 }
+            let s = cut(l, from, l.i)
+            put(mut l, .Id, s, 0)
             continue
         }
-        if c == '"' || c == '\'' {
-            i += 1
-            let text = std.bytes.Bytes.new()
-            while i < to && src.byte(i) != c {
-                if src.byte(i) == '\n' { fail unsupported(line, "this string never ends") }
-                escaped(src, to, mut i, line, mut text)?
-            }
-            if i >= to { fail unsupported(line, "this string never ends") }
-            i += 1
-            out.push(Tok { t: .Str, s: text.to_str() ?? "", line, nl })
-            nl = false
+        if c == '\'' {
+            l.i += 1
+            let v = char_at(mut l)?
+            if peek(l, 0) != '\'' { fail unsupported(l.line, "this character literal is not supported") }
+            l.i += 1
+            put(mut l, .Int, "", v.to_u64())
             continue
         }
-        if c == '`' {
-            // `a${b}c` becomes ("a" + (b) + "c").
-            i += 1
-            push_op(mut out, "(", line, nl)
-            let text = std.bytes.Bytes.new()
-            while i < to && src.byte(i) != '`' {
-                if src.byte(i) == '$' && i + 1 < to && src.byte(i + 1) == '{' {
-                    out.push(Tok { t: .Str, s: text.to_str() ?? "", line, nl: false })
-                    text.clear()
-                    i += 2
-                    let start = i
-                    let depth: u64 = 1
-                    while i < to && depth > 0 {
-                        let d = src.byte(i)
-                        if d == '`' { fail unsupported(line, "a template inside a template is not supported") }
-                        if d == '{' { depth += 1 }
-                        if d == '}' { depth -= 1 }
-                        i += 1
-                    }
-                    if depth > 0 { fail unsupported(line, "this template never ends") }
-                    push_op(mut out, "+", line, false)
-                    push_op(mut out, "(", line, false)
-                    lex_range(src, start, i - 1, ops, mut line, mut out)?
-                    push_op(mut out, ")", line, false)
-                    push_op(mut out, "+", line, false)
-                } else {
-                    if src.byte(i) == '\n' { line += 1 }
-                    escaped(src, to, mut i, line, mut text)?
-                }
-            }
-            if i >= to { fail unsupported(line, "this template never ends") }
-            i += 1
-            out.push(Tok { t: .Str, s: text.to_str() ?? "", line, nl: false })
-            push_op(mut out, ")", line, false)
-            nl = false
+        if c == '"' {
+            if peek(l, 1) == '"' && peek(l, 2) == '"' { fail unsupported(l.line, "block strings are not supported") }
+            quoted(mut l, to, true)?
             continue
         }
-        let op = op_at(src, i, ops)
-        i += op.len()
-        out.push(Tok { t: .Op, s: op, line, nl })
-        nl = false
+        let found = ""
+        for op in OPS.split(" ") {
+            if found == "" && l.i + op.len() <= to && l.src[l.i..].starts_with(op) { found = op.clone() }
+        }
+        if found == "" { found = cut(l, l.i, l.i + 1) }
+        l.i += found.len()
+        put(mut l, .Op, found, 0)
     }
 }
 
-priv fn escaped(src: str, to: u64, mut i: u64, line: u64, mut text: std.bytes.Bytes) fails { Fault } {
-    let c = src.byte(i)
-    i += 1
-    if c != '\\' {
-        text.push_byte(c)
-        return
+priv fn number_tok(mut l: Lexer) fails { Fault } {
+    let v: u64 = 0
+    let base: u64 = 10
+    if peek(l, 0) == '0' && (peek(l, 1) == 'x' || peek(l, 1) == 'b') {
+        base = if peek(l, 1) == 'x' { 16 } else { 2 }
+        l.i += 2
     }
-    if i >= to { fail unsupported(line, "this string never ends") }
-    let e = src.byte(i)
-    i += 1
-    if e == 'n' {
-        text.push_byte('\n')
-    } else if e == 't' {
-        text.push_byte('\t')
-    } else if e == '\\' || e == '"' || e == '\'' || e == '`' || e == '$' {
-        text.push_byte(e)
-    } else {
-        fail unsupported(line, "this string escape is not supported")
+    while true {
+        let c = peek(l, 0)
+        let d: u64 = 99
+        if is_digit(c) { d = (c - '0').to_u64() }
+        if base == 16 && c >= 'a' && c <= 'f' { d = (c - 'a').to_u64() + 10 }
+        if base == 16 && c >= 'A' && c <= 'F' { d = (c - 'A').to_u64() + 10 }
+        if c != '_' {
+            if d >= base { break }
+            v = v.checked_mul(base) catch { _ => fail unsupported(l.line, "this number is too large") }
+            v = v.checked_add(d) catch { _ => fail unsupported(l.line, "this number is too large") }
+        }
+        l.i += 1
     }
+    let field = l.out.len() > 0 && l.out[l.out.len() - 1].s == "." && l.out[l.out.len() - 1].t == T.Op
+    if peek(l, 0) == '.' && is_digit(peek(l, 1)) && !field { fail unsupported(l.line, "floating-point numbers are not supported") }
+    let from = l.i
+    while is_word(peek(l, 0)) { l.i += 1 }
+    let suffix = cut(l, from, l.i)
+    if suffix.starts_with("f") { fail unsupported(l.line, "floating-point numbers are not supported") }
+    put(mut l, .Int, suffix, v)
+}
+
+priv fn char_at(mut l: Lexer) -> u8 fails { Fault } {
+    let c = peek(l, 0)
+    l.i += 1
+    if c != '\\' { return c }
+    let e = peek(l, 0)
+    l.i += 1
+    if e == 'n' { return '\n' }
+    if e == 't' { return '\t' }
+    if e == 'r' { return '\r' }
+    if e == '0' { return 0 }
+    if e == '\\' || e == '"' || e == '\'' { return e }
+    if e == 'x' {
+        let v: u8 = 0
+        for _ in 0..2 {
+            let h = peek(l, 0)
+            l.i += 1
+            let d: u8 = if is_digit(h) { h - '0' } else if h >= 'a' && h <= 'f' { h - 'a' + 10 } else if h >= 'A' && h <= 'F' { h - 'A' + 10 } else { 0 }
+            v = v * 16 + d
+        }
+        return v
+    }
+    fail unsupported(l.line, "this escape is not supported")
+}
+
+/// Reads a quoted literal. With `mix`, writes tokens: "a${b}" becomes ("a" ++ (b) ++ "").
+priv fn quoted(mut l: Lexer, to: u64, mix: bool) -> str fails { Fault } {
+    l.i += 1
+    let text = std.bytes.Bytes.new()
+    let parts: u64 = 0
+    while l.i < to && peek(l, 0) != '"' {
+        let c = peek(l, 0)
+        let d = peek(l, 1)
+        if mix && c == '$' && d == '$' {
+            text.push_byte('$')
+            l.i += 2
+        } else if mix && c == '$' && (d == '{' || (is_word(d) && !is_digit(d))) {
+            if parts == 0 { put(mut l, .Op, "(", 0) } else { put(mut l, .Op, "++", 0) }
+            parts += 1
+            put(mut l, .Str, text.to_str() ?? "", 0)
+            text.clear()
+            put(mut l, .Op, "++", 0)
+            put(mut l, .Op, "(", 0)
+            l.i += 1
+            let from = l.i
+            let end = from
+            if d == '{' {
+                let depth: u64 = 0
+                while end < to {
+                    if l.src.byte(end) == '{' { depth += 1 }
+                    if l.src.byte(end) == '}' {
+                        depth -= 1
+                        if depth == 0 { break }
+                    }
+                    end += 1
+                }
+                l.i = from + 1
+                scan(mut l, end)?
+                l.i = end + 1
+            } else {
+                while is_word(peek(l, 0)) { l.i += 1 }
+                let name = cut(l, from, l.i)
+                put(mut l, .Id, name, 0)
+            }
+            put(mut l, .Op, ")", 0)
+        } else {
+            if c == '\n' { fail unsupported(l.line, "this string never ends") }
+            text.push_byte(char_at(mut l)?)
+        }
+    }
+    if l.i >= to { fail unsupported(l.line, "this string never ends") }
+    l.i += 1
+    let s = text.to_str() catch { _ => fail unsupported(l.line, "this string is not UTF-8") }
+    if mix {
+        if parts > 0 { put(mut l, .Op, "++", 0) }
+        put(mut l, .Str, s.clone(), 0)
+        if parts > 0 { put(mut l, .Op, ")", 0) }
+    }
+    s
 }

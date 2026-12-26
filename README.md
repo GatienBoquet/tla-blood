@@ -1,23 +1,30 @@
 # TLA-blood
 
-A model checker for TypeScript, written in [Blood](https://github.com/anomalyco/blood). It calls every exported function of a file, with every argument, in every state the file can reach. When a rule breaks, it prints the shortest list of calls that breaks it.
+A model checker for [Blood](https://github.com/anomalyco/blood), written in Blood. It runs your real `.blood` functions in every order, from every state they can reach, and prints the shortest list of calls that breaks a rule or traps.
 
-TLA-blood is an independent implementation inspired by [TLA-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai. It follows the same conventions for writing a model, shares no code with it, and isn't affiliated with it. TLA-ts covers far more.
+It is inspired by [TLA-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai, which does this for TypeScript. TLA-blood shares no code with it and isn't affiliated with it.
 
 ## Example
 
-`examples/seats.ts` sells one seat to two people. Each one looks first and books later. Shortened output:
+`examples/seats.blood` sells one seat to two people. Each one looks first and books later:
 
 ```text
-$ tla-blood examples/seats.ts
-FAIL  neverOversold() returned false
+$ tla-blood examples/seats.blood
+FAIL  book(1) traps: integer_overflow: 0 - 1 does not fit in u64 (line 19)
 
-  1. start
-  2. look("ana")
-  3. look("bob")
-  4. book("ana")
-  5. book("bob")
-       free = -1
+  1. init
+       free = 1
+       saw_free = [false, false]
+       has_ticket = [false, false]
+       sold = 0
+  2. look(0)
+       saw_free = [true, false]
+  3. look(1)
+       saw_free = [true, true]
+  4. book(0)
+       free = 0
+       has_ticket[0] = true
+       sold = 1
 ```
 
 ## Build
@@ -27,41 +34,53 @@ You need Blood 0.0.23 and Clang 16 or newer.
 ```sh
 blood test
 blood build -o tla-blood
-./tla-blood examples/seats.ts
+./tla-blood examples/seats.blood
 ```
 
 ## Write a model
 
-```ts
-let count = 0; // state: a top-level let
-export const add = (n: 1 | 2) => { if (count < 3) count += n; }; // action: changes state
-export const small = () => count < 5; // rule: no parameters, returns a boolean
+A model is a Blood file. TLA-blood looks for three things in it:
+
+- **The start:** `init() -> State`. If `init` has parameters, every value is a start.
+- **Actions:** each `pub fn f(mut s: State, ...)`. A call that changes nothing isn't a step.
+- **Rules:** each `pub fn r(s: State) -> bool`. It must return `true` in every state.
+
+Overflow, out-of-bounds access, division by zero, a failed `assert` and a broken `requires` fail the run without any rule.
+
+Parameters take every value of their type. Integers go from 0 to 3, or -3 to 3 when signed. To choose, write a refined type: `type Slot = u64 where self < 2`.
+
+## Check existing code
+
+Put the code first and the model last:
+
+```sh
+tla-blood pool.blood relay.blood pool_model.blood
 ```
 
-- A rule must return `true` in every state.
-- No function may crash with a `TypeError`, `RangeError` or `ReferenceError`.
-- A `let` with a type and no value starts at every value of its type.
-- `number` means -3 to 3, `string` means `""`, `"a"` and `"b"`, and arrays go up to 3 long. Use a union of literals to try other values.
+Give the model the same `namespace` as the code to reach its private functions. For calls that leave these files, such as the clock or a socket, list the possible answers in the model. Each one is explored:
+
+```blood
+// tla-any std.perf.now_ns = 0 | 99
+// tla-any Sys.recv = 4 | 0 | fail std.os.Errno { code: 11 }
+```
+
+A pass is only as good as these answers.
 
 | Option | Effect |
 |---|---|
-| `-checkDeadlock` | Fail when no action can run |
-| `-strictThrows` | Fail on errors the code throws itself |
+| `-checkDeadlock` | Fail when no action can change the state |
 | `-maxStates N` | Stop after N states (default 1,000,000) |
 
-Exit status: 0 pass, 1 could not finish, 11 deadlock, 12 a rule broke.
+Exit status: 0 pass, 1 could not finish, 11 deadlock, 12 a rule broke or the code trapped.
 
 ## Limits
 
-This is version 0.1, and Blood itself is pre-alpha.
+This is version 0.2, and Blood itself is pre-alpha.
 
-- It interprets the TypeScript directly. It doesn't generate TLA+, read `.tla` files or prove anything.
-- Not supported: classes, `async`, `import`, generics, regular expressions, liveness tags such as `@eventually`, and symmetry reduction.
-- Unsupported code stops the run with status 1. It never counts as a pass.
-- An exported function whose parameter values can't be listed is skipped, and the run says so.
-- A pass covers only the values and states that were tried.
-
-`tests/semantics.ts` holds JavaScript facts that must be true both in Node and here.
+- It interprets the source itself and doesn't use the Blood compiler. It doesn't check types or ownership: run `blood check` first.
+- Not supported: floats, block strings, traits and `impl`, services and layers, tasks, `ensures`, named arguments and most of `std`. `provide` runs only its body.
+- Code it can't run stops the search with status 1. It never counts as a pass. Definitions that can't be read matter only when something uses them.
+- It checks safety only, not "this happens eventually". It doesn't generate TLA+ or prove anything.
 
 ## License
 

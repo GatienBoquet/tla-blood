@@ -1,78 +1,99 @@
 namespace tla_blood
 
-fn status(src: str) -> u8 { check(src, "t.ts", Config {}).status }
+const HEAD: str = "namespace t\npub struct S { n: u64 = 0, xs: Vec<u64> = [] }\npub fn init() -> S { S {} }\n"
 
-fn says(src: str, want: str) -> bool { check(src, "t.ts", Config {}).text.contains(want) }
+fn run_on(body: str) -> Outcome { check([("t.blood", "$HEAD$body")], Config {}) }
 
-test "a template literal becomes a concatenation" {
-    let s = ""
-    for t in lex("let a = `x$${b+1}y` // c\n a ??= 1.5")? { s.push("${t.s} ") }
-    assert s == "let a = ( x + ( b + 1 ) + y ) a ??= 1.5 end of file "
-}
+fn status(body: str) -> u8 { run_on(body).status }
+
+fn says(body: str, want: str) -> bool { run_on(body).text.contains(want) }
+
+/// Whether `e`, a Blood expression, is true when TLA-blood runs it.
+fn holds(e: str) -> bool { status("pub fn ok(s: S) -> bool { $e }") == 0 }
 
 test "a broken rule gives the shortest trace" {
-    let src = "let n = 0; export const up = () => { n += 1 }; export const low = () => n < 2"
+    let src = "pub fn up(mut s: S) { s.n += 1 }\npub fn low(s: S) -> bool { s.n < 2 }"
     assert status(src) == 12
     assert says(src, "3. up()\n       n = 2")
     assert !says(src, "4. up()")
 }
 
 test "a guard keeps the state finite" {
-    assert says("let n = 0; export const up = () => { if (n < 2) n += 1 }; export const low = () => n < 3", "PASS  3 states, 2 steps, depth 3")
+    assert says("pub fn up(mut s: S) { if s.n < 2 { s.n += 1 } }\npub fn low(s: S) -> bool { s.n < 3 }", "PASS  3 states, 2 steps, depth 3")
 }
 
-test "two names can share one object, and the state remembers it" {
-    let src = "let a = [{ v: 0 }]; let b = a[0]; export const set = () => { b.v = 1 }; export const ok = () => a[0].v === 0"
-    assert status(src) == 12
+test "traps fail the run" {
+    assert says("pub fn down(mut s: S) { s.n -= 1 }", "integer_overflow")
+    assert says("pub fn at(mut s: S) { s.n = s.xs[0] }", "bounds_check")
+    assert says("pub fn div(mut s: S) { s.n = 1 / s.n }", "division_by_zero")
+    assert says("pub fn say(mut s: S) { assert s.n == 1 }", "assertion_failed")
+    assert says("fn f(n: u64) -> u64 requires n > 0 { n }\npub fn go(mut s: S) { s.n = f(s.n) }", "requires_violation")
+    assert says("pub fn b(mut s: S) { let x: u8 = 255\n s.n = (x + 1).to_u64() }", "does not fit in u8")
 }
 
-test "a write through a found element is a step" {
-    let src = "let xs = [{ v: 0 }]; export const set = () => { const x = xs.find((e) => e.v === 0); if (x) x.v = 7 }; export const ok = () => xs[0].v !== 7"
-    assert status(src) == 12
+test "values are copied, and mut parameters are written back" {
+    assert holds("let a: Vec<u64> = [1]\n let b = a.clone()\n b.push(2)\n a.len() == 1 && b.len() == 2")
+    assert status("fn add(mut xs: Vec<u64>, n: u64) { xs.push(n) }\npub fn go(mut s: S) { if s.xs.len() == 0 { add(mut s.xs, 7) } }\npub fn ok(s: S) -> bool { s.xs.len() == 0 }") == 12
+    assert holds("let xs: Vec<u64> = [1, 2]\n for x in mut xs { x += 1 }\n xs[0] == 2 && xs[1] == 3")
 }
 
-test "a let with no value starts at each value of its type" {
-    assert says("let a: 0 | 1 | 2; let b: boolean; export const ok = () => a < 3", "PASS  6 states")
+test "failures, options and defaults" {
+    assert holds("let xs: Vec<u64> = []\n (xs.pop() ?? 9) == 9")
+    assert holds("let xs: Vec<u64> = [4]\n (try xs.pop()).ok() is .Some(4) && xs.is_empty()")
+    assert holds("let o: Option<u64> = .Some(3)\n if o is .Some(v) && v > 2 { v == 3 } else { false }")
+    assert holds("let xs: Vec<u64> = []\n let r = xs.pop() catch { NotFound {} => 5 }\n r == 5")
+    assert holds("let .Some(x) = Option<u64>.None else { return true }\n x == 0")
 }
 
-test "type bounds" {
-    let g = parse("type A = boolean[]; type B = Set<boolean>; type C = Map<string, boolean>; type D = Record<\"x\" | \"y\", number>; type E = { a?: 1 | 2; b: boolean }; type F = [boolean, 1 | 2]")?
-    assert domain(g, g.types.get("A")?, 0)?.len() == 15
-    assert domain(g, g.types.get("B")?, 0)?.len() == 4
-    assert domain(g, g.types.get("C")?, 0)?.len() == 27
-    assert domain(g, g.types.get("D")?, 0)?.len() == 49
-    assert domain(g, g.types.get("E")?, 0)?.len() == 6
-    assert domain(g, g.types.get("F")?, 0)?.len() == 4
+test "control flow" {
+    assert holds("let r = loop (i: u64 = 0, sum: u64 = 0) { if i > 3 { break sum }\n continue(i + 1, sum + i) }\n r == 6")
+    assert holds("let n: u64 = 0\n for i in 0..=3 { if i == 1 { continue }\n n += i }\n n == 5")
+    assert holds("let n: u64 = 2\n match n { 0 | 1 => false, x if x == 2 => true, _ => false }")
+    assert holds("let xs: Vec<u64> = [3, 1, 2]\n xs.sort()\n xs.swap_remove(0) ?? 0 == 1 && xs[0] == 3")
 }
 
-test "a crash fails the run, and an error of its own does not" {
-    assert status("let u: { x: 1 } | null; export const go = () => u.x") == 12
-    let own = "let n = 0; export const go = () => { n = 1; throw new Error(\"no\") }"
-    assert status(own) == 0
-    assert check(own, "t.ts", Config { strict: true }).status == 12
+test "integers wrap, saturate and convert as Blood says" {
+    assert holds("let x: u64 = 0\n x.saturating_sub(1) == 0 && x.wrapping_sub(1) == std.u64.MAX")
+    assert holds("let x: u32 = 511\n x.to_u8() == 255 && x.to_u8().to_i8() == -1")
+    assert holds("(-7 / 2) == -3 && (-7 % 2) == -1")
+    assert holds("let x: u64 = 1 << 63\n x > 5 && x >> 63 == 1")
+}
+
+test "defer runs on return" {
+    assert status("fn f(mut s: S) { defer { s.n = 1 }\n return }\npub fn go(mut s: S) { f(mut s) }\npub fn ok(s: S) -> bool { s.n == 0 }") == 12
+}
+
+test "a refined type bounds a parameter" {
+    assert says("type W = u64 where self < 2\npub fn go(mut s: S, w: W) { s.n = w }", "go (2)")
+    assert says("pub enum E { A, B { x: bool } }\npub fn go(mut s: S, e: E) { if e is .A { s.n = 1 } }", "go (3)")
+}
+
+test "every answer of an outside call is explored" {
+    let src = "// tla-any os.read = 0 | 5 | fail std.os.Errno { code: 11 }\npub fn go(mut s: S) { s.n = os.read(3) ?? 9 }\n"
+    assert says("${src}pub fn ok(s: S) -> bool { s.n != 5 }", "with os.read -> 5")
+    assert says("${src}pub fn ok(s: S) -> bool { s.n != 9 }", "with os.read -> fail Errno { code: 11 }")
+    assert says("${src}pub fn ok(s: S) -> bool { s.n < 10 }", "PASS  3 states")
+}
+
+test "what can't be run never passes" {
+    assert says("pub fn go(mut s: S) { s.n = os.read(3) }", "`os.read` is outside the files given")
+    assert status("pub fn go(mut s: S) { while true { s.n = 0 } }") == 1
+    assert status("pub fn go(mut s: S) { s.n = 1.5 }") == 1
+    assert status("") == 1
+    assert check([], Config {}).status == 1
+    let r = check([("t.blood", "${HEAD}pub fn up(mut s: S) { s.n += 1 }")], Config { max_states: 20 })
+    assert r.status == 1 && r.text.contains("incomplete")
 }
 
 test "a deadlock only counts when asked" {
-    let src = "let n = 0; export const go = () => { n = 1 }"
-    assert status(src) == 0
-    assert check(src, "t.ts", Config { deadlock: true }).status == 11
+    let src = "${HEAD}pub fn go(mut s: S) { s.n = 1 }"
+    assert check([("t.blood", src.clone())], Config {}).status == 0
+    assert check([("t.blood", src)], Config { deadlock: true }).status == 11
 }
 
-test "code outside the subset never passes" {
-    assert status("export const ok = () => mystery()") == 1
-    assert status("let n = 0; export const f = () => { try { mystery() } catch { n = 1 } }") == 1
-    assert status("/** @eventually */ export const ok = () => true") == 1
-    assert status("let n = 0; export async function f() { n = 1 }") == 1
-    assert status("let n = 0; export const f = () => { while (true) { n = 0 } }") == 1
-    assert status("let n = 0; export const f = () => { n = 1; return true }") == 1
-    assert status("") == 1
-}
-
-test "a skipped function is reported" {
-    assert says("export const ok = () => true; export const f = (x) => x", "skipped     f: parameter x: it has no type")
-}
-
-test "a search that hits its limit does not pass" {
-    let r = check("let n = 0; export const up = () => { n += 1 }", "t.ts", Config { max_states: 20 })
-    assert r.status == 1 && r.text.contains("incomplete")
+test "the model calls code from other files" {
+    let code = "namespace lib\npub struct Q { len: u64 }\npub fn Q.take(mut q: Q) { q.len -= 1 }\n"
+    let model = "namespace m\npub fn init() -> lib.Q { lib.Q { len: 1 } }\npub fn go(mut q: lib.Q) { q.take() }\n"
+    let r = check([("lib.blood", code), ("m.blood", model)], Config {})
+    assert r.status == 12 && r.text.contains("0 - 1 does not fit in u64")
 }

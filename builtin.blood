@@ -1,366 +1,345 @@
 namespace tla_blood
 
-priv fn arg(argv: Vec<V>, i: u64) -> V { if i < argv.len() { argv[i].clone() } else { V.Undef } }
+priv fn some(move v: V) -> V { case("Some", [v]) }
+priv fn none() -> V { case("None", []) }
+priv fn count_of(n: u64) -> V { int("u64", n) }
 
-/// A slice bound: negative counts from the end, and the result stays inside `len`.
-priv fn bound(v: V, len: u64, fallback: u64) -> u64 {
-    if v is .Undef { return fallback }
-    let x = number(v)
-    let n = len.to_f64()
-    if x < 0.0 { x = x + n }
-    if x < 0.0 || x.is_nan() { return 0 }
-    if x > n { len } else { x.to_u64() }
+/// The `NotFound` failure of `Vec.pop` and friends.
+priv fn missing(mut m: M) -> Fault {
+    m.val = V { k: .Rec, s: "std.NotFound" }
+    Fault { why: .Raised }
 }
 
-/// A global function, such as `Math.min` or `Object.keys`.
-fn builtin(mut m: M, name: str, argv: Vec<V>, line: u64) -> V fails { Fault } {
-    let a = arg(argv, 0)
-    if name.starts_with("console.") { return .Undef }
-    if name == "String" { return .Str(text(m, a)) }
-    if name == "Boolean" { return .Bool(truthy(a)) }
-    if name == "Number" && !(a is .Ref(_)) { return .Num(number(a)) }
-    if name == "Number.isInteger" { return .Bool(if a is .Num(x) { x.to_i64().to_f64() == x } else { false }) }
-    if name == "Number.isNaN" { return .Bool(if a is .Num(x) { x.is_nan() } else { false }) }
-    if name == "Array.isArray" { return .Bool(if a is .Ref(r) { m.heap[r].h == H.Arr } else { false }) }
-    if name == "Math.min" || name == "Math.max" {
-        let low = name == "Math.min"
-        let best = if low { 1.0 / 0.0 } else { -1.0 / 0.0 }
-        for v in argv {
-            let x = number(v)
-            if x.is_nan() { return .Num(x) }
-            if (low && x < best) || (!low && x > best) { best = x }
-        }
-        return .Num(best)
-    }
-    if name == "Math.abs" {
-        let x = number(a)
-        return .Num(if x < 0.0 { 0.0 - x } else { x })
-    }
-    if name == "Math.floor" || name == "Math.ceil" || name == "Math.trunc" {
-        let x = number(a)
-        if x.is_nan() || x > 9.0e15 || x < -9.0e15 { return .Num(x) }
-        let t = x.to_i64().to_f64()
-        if name == "Math.floor" && t > x { t = t - 1.0 }
-        if name == "Math.ceil" && t < x { t = t + 1.0 }
-        return .Num(t)
-    }
-    if name == "Object.assign" && a is .Ref(_) {
-        for i in 1..argv.len() { spread_into(mut m, a, argv[i], line)? }
-        return a
-    }
-    if (name == "Object.keys" || name == "Object.values" || name == "Object.entries") && a is .Ref(r) {
-        if m.heap[r].h == H.Obj {
-            if name == "Object.values" {
-                let vals = m.heap[r].vals.clone()
-                return m.array(move vals)
-            }
-            let out: Vec<V> = []
-            for i in 0..m.heap[r].keys.len() {
-                let k = V.Str(m.heap[r].keys[i].clone())
-                if name == "Object.keys" {
-                    out.push(move k)
-                } else {
-                    let v = m.heap[r].vals[i].clone()
-                    out.push(m.array([k, v]))
-                }
-            }
-            return m.array(move out)
-        }
-    }
-    if name == "Array.from" && argv.len() == 1 && a is .Ref(r) {
-        if m.heap[r].h == H.Arr || m.heap[r].h == H.Set {
-            let vals = m.heap[r].vals.clone()
-            return m.array(move vals)
-        }
-    }
-    fail unsupported(line, "`$name` is not supported with these arguments")
+priv fn overflow(mut m: M) -> Fault {
+    m.val = V { k: .Rec, s: "std.Overflow" }
+    Fault { why: .Raised }
 }
 
-priv fn spread_into(mut m: M, o: V, v: V, line: u64) fails { Fault } {
-    if o is .Ref(t) && v is .Ref(r) {
-        if m.heap[r].h == H.Obj && m.heap[t].h == H.Obj {
-            for i in 0..m.heap[r].keys.len() {
-                let key = m.heap[r].keys[i].clone()
-                let x = m.heap[r].vals[i].clone()
-                if key_of(m.heap[t].keys, key) is .Some(j) {
-                    m.heap[t].vals[j] = move x
-                } else {
-                    m.heap[t].keys.push(key)
-                    m.heap[t].vals.push(move x)
-                }
-            }
-            return
+/// Functions of `std` that take no receiver, and `Type.method(x)` written out.
+fn static_call(g: Prog, mut m: M, name: str, args: Vec<V>, home: Option<Place>, line: u64) -> Option<V> fails { Fault } {
+    let f = last_of(name)
+    let owner = if f.len() == name.len() { "" } else { last_of(name[..name.len() - f.len() - 1]) }
+    if f == "new" || f == "with_capacity" || f == "new_linear" {
+        if owner == "Vec" || owner == "Bytes" { return .Some(list([])) }
+        if owner == "Set" { return .Some(V { k: .Set }) }
+        if owner == "Map" || owner == "OrderedMap" { return .Some(V { k: .Map }) }
+        if owner == "Box" && args.len() == 1 { return .Some(args[0].clone()) }
+    }
+    if (f == "filled" || f == "zeroed") && args.len() > 0 {
+        let kids: Vec<V> = []
+        for _ in 0..args[0].n { kids.push(if args.len() > 1 { args[1].clone() } else { int("u8", 0) }) }
+        return .Some(list(move kids))
+    }
+    if owner == "num" && (f == "min" || f == "max") && args.len() == 2 {
+        let t = if args[0].s != "" { args[0].s.clone() } else { args[1].s.clone() }
+        let less = order(int(t, args[0].n), int(t, args[1].n)) < 0
+        return .Some(int(t, if less == (f == "min") { args[0].n } else { args[1].n }))
+    }
+    if owner == "mem" && (f == "take" || f == "replace") {
+        let .Some(p) = home else { fail unsupported(line, "`$name` needs a variable") }
+        let old = args[0].clone()
+        let new = if args.len() > 1 { args[1].clone() } else if old.k == VK.Case { none() } else { V { k: old.k, s: if old.k == VK.Int { old.s.clone() } else { "" } } }
+        if old.k == VK.Rec && args.len() < 2 { fail unsupported(line, "`std.mem.take` of a struct is not supported") }
+        write_home(g, mut m, p, move new)
+        return .Some(old)
+    }
+    if owner == "bytes" && f == "load_u32_le" && args.len() == 2 {
+        let v: u64 = 0
+        for k in 0..4 {
+            let i = args[1].n + k
+            if i >= args[0].kids.len() { fail trap(line, "bounds_check: byte $i of ${args[0].kids.len()}") }
+            v = v | (args[0].kids[i].n << (8 * k))
         }
+        return .Some(int("u32", v))
     }
-    fail unsupported(line, "Object.assign needs plain objects")
-}
-
-/// A method of a string, array, set or map.
-fn method(p: Prog, mut m: M, recv: V, name: str, argv: Vec<V>, line: u64) -> V fails { Fault } {
-    if recv is .Str(s) { return str_method(mut m, s, name, argv, line)? }
-    if recv is .Ref(r) {
-        if m.heap[r].h == H.Arr { return arr_method(p, mut m, r, name, argv, line)? }
-        return table_method(p, mut m, r, name, argv, line)?
-    }
-    fail unsupported(line, "the method `$name` is not supported on ${show(m, recv, 0)}")
-}
-
-priv fn str_method(mut m: M, s: str, name: str, argv: Vec<V>, line: u64) -> V fails { Fault } {
-    let a = arg(argv, 0)
-    for i in 0..s.len() {
-        if s.byte(i) >= 128 { fail unsupported(line, "string methods only support ASCII text") }
-    }
-    if name == "trim" { return .Str(s.trim().clone()) }
-    if name == "toString" { return .Str(s.clone()) }
-    if name == "slice" {
-        let from = bound(a, s.len(), 0)
-        let to = bound(arg(argv, 1), s.len(), s.len())
-        return .Str(if from < to { s[from..to].clone() } else { "" })
-    }
-    if a is .Str(t) && argv.len() == 1 {
-        if name == "includes" { return .Bool(s.contains(t)) }
-        if name == "startsWith" { return .Bool(s.starts_with(t)) }
-        if name == "endsWith" { return .Bool(s.ends_with(t)) }
-        if name == "split" && t.len() > 0 {
-            let out: Vec<V> = []
-            for x in s.split(t) { out.push(.Str(x.clone())) }
-            return m.array(move out)
-        }
-    }
-    fail unsupported(line, "the string method `$name` is not supported with these arguments")
-}
-
-priv fn arr_method(p: Prog, mut m: M, r: u64, name: str, argv: Vec<V>, line: u64) -> V fails { Fault } {
-    let a = arg(argv, 0)
-    let len = m.heap[r].vals.len()
-    let me = V.Ref(r)
-    if name == "push" || name == "unshift" {
-        if len + argv.len() > MAX_LEN { fail unsupported(line, "an array grew past $MAX_LEN elements") }
-        if name == "push" {
-            for x in argv { m.heap[r].vals.push(x.clone()) }
-        } else {
-            let vals = argv.clone()
-            for i in 0..len { vals.push(m.heap[r].vals[i].clone()) }
-            m.heap[r].vals = move vals
-        }
-        return .Num(m.heap[r].vals.len().to_f64())
-    }
-    if name == "pop" || name == "shift" {
-        if len == 0 { return .Undef }
-        return take_at(mut m, r, if name == "pop" { len - 1 } else { 0 })
-    }
-    if name == "includes" && argv.len() == 1 { return .Bool(index_of(m.heap[r].vals, a).is_some()) }
-    if name == "indexOf" && argv.len() == 1 {
-        for i in 0..len {
-            if same(m.heap[r].vals[i], a) { return .Num(i.to_f64()) }
-        }
-        return .Num(-1.0)
-    }
-    if name == "at" {
-        let i = number(a)
-        if i < 0.0 { i = i + len.to_f64() }
-        return if i >= 0.0 && i < len.to_f64() { m.heap[r].vals[i.to_u64()].clone() } else { V.Undef }
-    }
-    if name == "join" {
+    if owner == "text" && f == "join" {
         let parts: Vec<str> = []
-        for x in m.heap[r].vals { parts.push(if x is .Undef | .Null { "" } else { text(m, x) }) }
-        return .Str(std.text.join(parts, if a is .Str(t) { t } else { "," }))
+        for x in args[0].kids { parts.push(x.s.clone()) }
+        return .Some(string(std.text.join(parts, args[1].s)))
     }
-    if name == "slice" {
-        let from = bound(a, len, 0)
-        let to = bound(arg(argv, 1), len, len)
-        let out: Vec<V> = []
-        for i in from..std.num.max(from, to) { out.push(m.heap[r].vals[i].clone()) }
-        return m.array(move out)
-    }
-    if name == "splice" && argv.len() >= 1 {
-        let from = bound(a, len, 0)
-        let count = bound(arg(argv, 1), len - from, if argv.len() == 1 { len - from } else { 0 })
-        if arg(argv, 1) is .Num(x) && x < 0.0 { count = 0 }
-        let kept: Vec<V> = []
-        let out: Vec<V> = []
-        for i in 0..=len {
-            if i == from {
-                for j in 2..argv.len() { kept.push(argv[j].clone()) }
-            }
-            if i < len {
-                if i >= from && i < from + count {
-                    out.push(m.heap[r].vals[i].clone())
-                } else {
-                    kept.push(m.heap[r].vals[i].clone())
-                }
-            }
+    if f == "dbg" && args.len() == 1 { return .Some(args[0].clone()) }
+    for t in "Vec Option Result Map Set Bytes str u64 i64 u32 i32 u8 i8 u16 i16".split(" ") {
+        if owner == t && args.len() > 0 {
+            let rest: Vec<V> = []
+            for i in 1..args.len() { rest.push(args[i].clone()) }
+            let me = args[0].clone()
+            let out = method(g, mut m, mut me, f, rest, line)?
+            if home is .Some(p) { if !same(me, args[0]) { write_home(g, mut m, p, move me) } }
+            return .Some(out)
         }
-        m.heap[r].vals = move kept
-        return m.array(move out)
     }
-    if name == "concat" {
-        let out = m.heap[r].vals.clone()
-        for x in argv {
-            let flat = false
-            if x is .Ref(q) {
-                if m.heap[q].h == H.Arr {
-                    flat = true
-                    for y in m.heap[q].vals { out.push(y.clone()) }
-                }
-            }
-            if !flat { out.push(x.clone()) }
-        }
-        return m.array(move out)
-    }
-    if name == "reverse" || name == "toReversed" {
-        let out: Vec<V> = []
-        for i in 0..len { out.push(m.heap[r].vals[len - 1 - i].clone()) }
-        if name == "toReversed" { return m.array(move out) }
-        m.heap[r].vals = move out
-        return me
-    }
-    if name == "sort" || name == "toSorted" {
-        // An insertion sort keeps equal elements in order, as JavaScript does.
-        let xs = m.heap[r].vals.clone()
-        for i in 1..xs.len() {
-            let j = i
-            while j > 0 {
-                let after = false
-                if a is .Undef {
-                    after = text(m, xs[j - 1]).cmp(text(m, xs[j])) is .Greater
-                } else {
-                    after = number(call(p, mut m, a, [xs[j - 1].clone(), xs[j].clone()], "comparator")?) > 0.0
-                }
-                if !after { break }
-                let t = xs[j].clone()
-                xs[j] = xs[j - 1].clone()
-                xs[j - 1] = move t
-                j -= 1
-            }
-        }
-        if name == "toSorted" { return m.array(move xs) }
-        m.heap[r].vals = move xs
-        return me
-    }
-    if name == "reduce" {
-        let i: u64 = 0
-        let acc = arg(argv, 1)
-        if argv.len() < 2 {
-            if len == 0 { fail engine("TypeError: Reduce of empty array with no initial value") }
-            acc = m.heap[r].vals[0].clone()
-            i = 1
-        }
-        while i < m.heap[r].vals.len() && i < len {
-            let x = m.heap[r].vals[i].clone()
-            acc = call(p, mut m, a, [acc.clone(), x, .Num(i.to_f64()), me.clone()], "callback")?
-            i += 1
-        }
-        return acc
-    }
-    let known = false
-    for w in "forEach map filter find findIndex some every flatMap".split(" ") {
-        if name == w { known = true }
-    }
-    if !known { fail unsupported(line, "the array method `$name` is not supported with these arguments") }
-    let out: Vec<V> = []
-    let i: u64 = 0
-    while i < len {
-        // `find` and `findIndex` still visit an element that the callback removed.
-        if i >= m.heap[r].vals.len() && !name.starts_with("find") { break }
-        let x = if i < m.heap[r].vals.len() { m.heap[r].vals[i].clone() } else { V.Undef }
-        let v = call(p, mut m, a, [x.clone(), .Num(i.to_f64()), me.clone()], "callback")?
-        let yes = truthy(v)
-        if name == "find" && yes { return x }
-        if name == "findIndex" && yes { return .Num(i.to_f64()) }
-        if name == "some" && yes { return .Bool(true) }
-        if name == "every" && !yes { return .Bool(false) }
-        if name == "filter" && yes { out.push(move x) }
-        if name == "map" { out.push(v.clone()) }
-        if name == "flatMap" {
-            let flat = false
-            if v is .Ref(q) {
-                if m.heap[q].h == H.Arr {
-                    flat = true
-                    for y in m.heap[q].vals { out.push(y.clone()) }
-                }
-            }
-            if !flat { out.push(v.clone()) }
-        }
-        i += 1
-    }
-    if name == "some" { return .Bool(false) }
-    if name == "every" { return .Bool(true) }
-    if name == "findIndex" { return .Num(-1.0) }
-    if name == "find" || name == "forEach" { return .Undef }
-    m.array(move out)
+    .None
 }
 
-priv fn take_at(mut m: M, r: u64, i: u64) -> V {
-    let out = m.heap[r].vals[i].clone()
-    let kept: Vec<V> = []
-    for j in 0..m.heap[r].vals.len() {
-        if j != i { kept.push(m.heap[r].vals[j].clone()) }
+/// A built-in method. `me` is the receiver, which it may change.
+fn method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
+    if args.len() == 0 {
+        for w in "clone to_owned view_of as_str move view get_ref to_vec share items_view as_view".split(" ") { if w == f { return me.clone() } }
     }
-    m.heap[r].vals = move kept
+    if f == "eq" && args.len() == 1 { return boolean(same(me, args[0])) }
+    match me.k {
+        .Int => int_method(mut m, me, f, args, line)?
+        .Str => str_method(g, mut me, f, args, line)?
+        .Vec => vec_method(g, mut m, mut me, f, args, line)?
+        .Set | .Map => table_method(g, mut m, mut me, f, args, line)?
+        .Case => case_method(g, mut m, me, f, args, line)?
+        _ => fail unsupported(line, "the method `$f` on ${show(g, me)}")
+    }
+}
+
+priv fn int_method(mut m: M, me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
+    if f.starts_with("to_") && is_int(f[3..]) {
+        let t = f[3..].clone()
+        return int(t, wrap(t, me.n))
+    }
+    if args.len() == 1 {
+        let b = args[0].clone()
+        let t = if me.s != "" { me.s.clone() } else { b.s.clone() }
+        if f == "cmp" { return case(if order(me, b) < 0 { "Less" } else if me.n == b.n { "Equal" } else { "Greater" }, []) }
+        for how in "saturating checked wrapping".split(" ") {
+            if !f.starts_with(how) { continue }
+            let op = ""
+            if f.ends_with("_add") { op = "+" }
+            if f.ends_with("_sub") { op = "-" }
+            if f.ends_with("_mul") { op = "*" }
+            if f.ends_with("_div") { op = "/" }
+            if op == "" { break }
+            let got: Result<V, Fault> = try arith(op, me, b, line)
+            if got is .Ok(v) { return v.clone() }
+            if how == "checked" { fail overflow(mut m) }
+            if how == "saturating" && !signed(t) {
+                return int(t, if op == "-" { 0 } else if width(t) == 64 { std.u64.MAX } else { (1 << width(t)) - 1 })
+            }
+            if how == "wrapping" && op != "/" {
+                return int(t, wrap(t, if op == "+" { me.n.wrapping_add(b.n) } else if op == "-" { me.n.wrapping_sub(b.n) } else { me.n.wrapping_mul(b.n) }))
+            }
+        }
+    }
+    fail unsupported(line, "the integer method `$f`")
+}
+
+priv fn str_method(g: Prog, mut me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
+    let s = me.s.clone()
+    if f == "len" { return count_of(s.len()) }
+    if f == "is_empty" { return boolean(s.len() == 0) }
+    if f == "trim" || f == "trim_view" { return string(s.trim().clone()) }
+    if f == "clear" {
+        me.s = ""
+        return unit()
+    }
+    if args.len() == 1 && args[0].k == VK.Str {
+        let t = args[0].s.clone()
+        if f == "push" {
+            me.s.push(t)
+            return unit()
+        }
+        if f == "starts_with" { return boolean(s.starts_with(t)) }
+        if f == "ends_with" { return boolean(s.ends_with(t)) }
+        if f == "contains" { return boolean(s.contains(t)) }
+        if f == "split" && t.len() > 0 {
+            let kids: Vec<V> = []
+            for x in s.split(t) { kids.push(string(x.clone())) }
+            return list(move kids)
+        }
+    }
+    if f == "byte" && args.len() == 1 {
+        if args[0].n >= s.len() { fail trap(line, "bounds_check: index ${args[0].n} of ${s.len()}") }
+        return int("u8", s.byte(args[0].n).to_u64())
+    }
+    if f.starts_with("push_") && args.len() == 1 && args[0].k == VK.Int {
+        me.s.push(plain(g, args[0], line)?)
+        return unit()
+    }
+    fail unsupported(line, "the string method `$f`")
+}
+
+priv fn drop_one(mut me: V, i: u64) {
+    let kids: Vec<V> = []
+    for j in 0..me.kids.len() { if j != i { kids.push(me.kids[j].clone()) } }
+    me.kids = move kids
+    if me.ks.len() > 0 {
+        let ks: Vec<V> = []
+        for j in 0..me.ks.len() { if j != i { ks.push(me.ks[j].clone()) } }
+        me.ks = move ks
+    }
+}
+
+/// Removes entry `i` the way `swap_remove` does: the last one takes its place.
+priv fn swap_out(mut me: V, i: u64) -> V {
+    let out = me.kids[i].clone()
+    let last = me.kids.len() - 1
+    me.kids[i] = me.kids[last].clone()
+    if me.ks.len() > 0 { me.ks[i] = me.ks[last].clone() }
+    drop_one(mut me, last)
     out
 }
 
-/// Methods of `Set` and `Map`. `keys`, `values` and `entries` give arrays, which loops and
-/// spreads read the same way as iterators.
-priv fn table_method(p: Prog, mut m: M, r: u64, name: str, argv: Vec<V>, line: u64) -> V fails { Fault } {
-    let a = arg(argv, 0)
-    let set = m.heap[r].h == H.Set
-    let found = if set { index_of(m.heap[r].vals, a) } else { index_of(m.heap[r].ks, a) }
-    if name == "has" { return .Bool(found.is_some()) }
-    if name == "clear" {
-        m.heap[r].ks.clear()
-        m.heap[r].vals.clear()
-        return .Undef
+priv fn vec_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
+    let len = me.kids.len()
+    if f == "len" { return count_of(len) }
+    if f == "is_empty" { return boolean(len == 0) }
+    if f == "clear" {
+        me.kids.clear()
+        return unit()
     }
-    if name == "delete" {
-        if found is .Some(i) {
-            take_at(mut m, r, i)
-            if !set {
-                let ks: Vec<V> = []
-                for j in 0..m.heap[r].ks.len() {
-                    if j != i { ks.push(m.heap[r].ks[j].clone()) }
-                }
-                m.heap[r].ks = move ks
-            }
-            return .Bool(true)
-        }
-        return .Bool(false)
+    if f == "reserve" || f == "shrink_to_fit" { return unit() }
+    if f == "pop" {
+        if len == 0 { fail missing(mut m) }
+        let v = me.kids[len - 1].clone()
+        drop_one(mut me, len - 1)
+        return v
     }
-    if set && name == "add" {
-        if found.is_none() { m.heap[r].vals.push(a.clone()) }
-        return .Ref(r)
+    if f == "reverse" {
+        me.kids.reverse()
+        return unit()
     }
-    if !set && name == "get" {
-        return if found is .Some(i) { m.heap[r].vals[i].clone() } else { V.Undef }
-    }
-    if !set && name == "set" {
-        let v = arg(argv, 1)
-        if found is .Some(i) {
-            m.heap[r].vals[i] = move v
-        } else {
-            m.heap[r].ks.push(a.clone())
-            m.heap[r].vals.push(move v)
-        }
-        return .Ref(r)
-    }
-    let keys = if set { m.heap[r].vals.clone() } else { m.heap[r].ks.clone() }
-    let vals = m.heap[r].vals.clone()
-    if name == "keys" { return m.array(move keys) }
-    if name == "values" { return m.array(move vals) }
-    if name == "entries" {
-        let out: Vec<V> = []
-        for i in 0..vals.len() { out.push(m.array([keys[i].clone(), vals[i].clone()])) }
-        return m.array(move out)
-    }
-    if name == "forEach" {
-        for i in 0..vals.len() {
-            call(p, mut m, a, [vals[i].clone(), keys[i].clone(), .Ref(r)], "callback")?
-            if m.heap[r].vals.len() != vals.len() {
-                fail unsupported(line, "changing a Set or Map inside its own forEach is not supported")
+    if f == "to_str" || f == "into_vec" { return me.clone() }
+    if f == "sort" || f == "sort_by" {
+        for i in 1..std.num.max(len, 1) {
+            let j = i
+            while j > 0 {
+                let after = if f == "sort" { order(me.kids[j - 1], me.kids[j]) > 0 } else { apply(g, mut m, args[0], [me.kids[j - 1].clone(), me.kids[j].clone()], line)?.s == "Greater" }
+                if !after { break }
+                let t = me.kids[j].clone()
+                me.kids[j] = me.kids[j - 1].clone()
+                me.kids[j - 1] = move t
+                j -= 1
             }
         }
-        return .Undef
+        return unit()
     }
-    fail unsupported(line, "the method `$name` is not supported with these arguments")
+    if f == "first" || f == "last" {
+        if len == 0 { return none() }
+        return some(me.kids[if f == "first" { 0 } else { len - 1 }].clone())
+    }
+    if args.len() == 1 && args[0].k == VK.Fn {
+        let kept: Vec<V> = []
+        for i in 0..len {
+            let v = apply(g, mut m, args[0], [me.kids[i].clone()], line)?
+            let yes = v.k == VK.Bool && v.n == 1
+            if f == "find_index" && yes { return some(count_of(i)) }
+            if f == "find" && yes { return some(me.kids[i].clone()) }
+            if f == "any" && yes { return boolean(true) }
+            if f == "all" && !yes { return boolean(false) }
+            if (f == "filter" || f == "retain") && yes { kept.push(me.kids[i].clone()) }
+            if f == "map" { kept.push(move v) }
+        }
+        if f == "find_index" || f == "find" { return none() }
+        if f == "any" { return boolean(false) }
+        if f == "all" { return boolean(true) }
+        if f == "filter" || f == "map" { return list(move kept) }
+        if f == "retain" {
+            me.kids = move kept
+            return unit()
+        }
+    }
+    if args.len() == 1 {
+        let x = args[0].clone()
+        if f == "push" || f == "push_linear" || f == "push_byte" {
+            if len >= MAX_ITEMS { fail unsupported(line, "a Vec grew past $MAX_ITEMS items") }
+            if x.k == VK.Int && x.s == "" && len > 0 { x.s = me.kids[0].s.clone() }
+            me.kids.push(move x)
+            return unit()
+        }
+        if f == "contains" { return boolean(find(me.kids, x).is_some()) }
+        if f == "push_u32_le" {
+            for k in 0..4 { me.kids.push(int("u8", (x.n >> (8 * k)) & 255)) }
+            return unit()
+        }
+        if f == "push_bytes" || f == "append" || f == "append_move" || f == "append_copy" || f == "append_cloned" {
+            for y in x.kids { me.kids.push(y.clone()) }
+            return unit()
+        }
+        if f == "push_str" {
+            for k in 0..x.s.len() { me.kids.push(int("u8", x.s.byte(k).to_u64())) }
+            return unit()
+        }
+        if x.k == VK.Int {
+            if f == "get" || f == "remove" || f == "swap_remove" {
+                if x.n >= len { fail missing(mut m) }
+                if f == "swap_remove" { return swap_out(mut me, x.n) }
+                let v = me.kids[x.n].clone()
+                if f == "remove" { drop_one(mut me, x.n) }
+                return v
+            }
+            if f == "get_view" || f == "get_cloned" { return if x.n < len { some(me.kids[x.n].clone()) } else { none() } }
+            if f == "truncate" {
+                while me.kids.len() > x.n { drop_one(mut me, me.kids.len() - 1) }
+                return unit()
+            }
+            if f == "consume" {
+                if x.n > len { fail trap(line, "bounds_check: consume ${x.n} of $len") }
+                for _ in 0..x.n { drop_one(mut me, 0) }
+                return unit()
+            }
+        }
+    }
+    if args.len() == 2 && (f == "slice" || f == "view_range") {
+        if args[0].n > args[1].n || args[1].n > len { fail trap(line, "bounds_check: ${args[0].n}..${args[1].n} of $len") }
+        let kids: Vec<V> = []
+        for i in args[0].n..args[1].n { kids.push(me.kids[i].clone()) }
+        return list(move kids)
+    }
+    if args.len() == 2 && f == "insert" {
+        if args[0].n > len { fail trap(line, "bounds_check: insert at ${args[0].n} of $len") }
+        let kids: Vec<V> = []
+        for i in 0..=len {
+            if i == args[0].n { kids.push(args[1].clone()) }
+            if i < len { kids.push(me.kids[i].clone()) }
+        }
+        me.kids = move kids
+        return unit()
+    }
+    fail unsupported(line, "the Vec method `$f`")
+}
+
+priv fn table_method(g: Prog, mut m: M, mut me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
+    let set = me.k == VK.Set
+    if f == "len" { return count_of(me.kids.len()) }
+    if f == "is_empty" { return boolean(me.kids.len() == 0) }
+    if f == "clear" {
+        me.kids.clear()
+        me.ks.clear()
+        return unit()
+    }
+    if f == "items" || f == "values" || f == "values_view" { return list(me.kids.clone()) }
+    if f == "keys" || f == "keys_view" { return list(me.ks.clone()) }
+    if args.len() >= 1 {
+        let k = args[0].clone()
+        let at = if set { find(me.kids, k) } else { find(me.ks, k) }
+        if f == "contains" { return boolean(at.is_some()) }
+        if f == "insert" && set {
+            if at.is_none() { me.kids.push(move k) }
+            return boolean(at.is_none())
+        }
+        if f == "insert" && args.len() == 2 {
+            if at is .Some(i) { me.kids[i] = args[1].clone() } else {
+                me.ks.push(move k)
+                me.kids.push(args[1].clone())
+            }
+            return unit()
+        }
+        if f == "remove" || f == "shift_remove" {
+            let .Some(i) = at else { return if set { boolean(false) } else { none() } }
+            let v = me.kids[i].clone()
+            if f == "remove" { swap_out(mut me, i) } else { drop_one(mut me, i) }
+            return if set { boolean(true) } else { some(move v) }
+        }
+        if !set && (f == "lookup" || f == "get_view" || f == "get_cloned") { return if at is .Some(i) { some(me.kids[i].clone()) } else { none() } }
+        if !set && f == "get" { return if at is .Some(i) { me.kids[i].clone() } else { fail missing(mut m) } }
+    }
+    fail unsupported(line, "the method `$f` on ${show(g, me)}")
+}
+
+priv fn case_method(g: Prog, mut m: M, me: V, f: str, args: Vec<V>, line: u64) -> V fails { Fault } {
+    if f == "is_some" || f == "is_none" { return boolean((me.s == "Some") == (f == "is_some")) }
+    if f == "is_ok" || f == "is_err" { return boolean((me.s == "Ok") == (f == "is_ok")) }
+    if f == "ok" { return if me.s == "Ok" { some(me.kids[0].clone()) } else { none() } }
+    if f == "err" { return if me.s == "Err" { some(me.kids[0].clone()) } else { none() } }
+    if f == "unwrap_or" && args.len() == 1 { return if me.s == "Some" || me.s == "Ok" { me.kids[0].clone() } else { args[0].clone() } }
+    if f == "map" && args.len() == 1 && (me.s == "Some" || me.s == "None") {
+        if me.s == "None" { return me.clone() }
+        return some(apply(g, mut m, args[0], [me.kids[0].clone()], line)?)
+    }
+    fail unsupported(line, "the method `$f` on ${show(g, me)}")
 }

@@ -1,0 +1,24 @@
+/// Two people book the last seat. Each one looks first and books later.
+namespace seats
+
+type Person = u64 where self < 2
+
+pub struct Hall {
+    free: u64
+    saw_free: Vec<bool>
+    has_ticket: Vec<bool>
+    sold: u64 = 0
+}
+
+pub fn init() -> Hall { Hall { free: 1, saw_free: [false, false], has_ticket: [false, false] } }
+
+pub fn look(mut h: Hall, who: Person) { h.saw_free[who] = h.free > 0 }
+
+pub fn book(mut h: Hall, who: Person) {
+    if !h.saw_free[who] || h.has_ticket[who] { return }
+    h.free -= 1
+    h.has_ticket[who] = true
+    h.sold += 1
+}
+
+pub fn one_ticket_per_seat(h: Hall) -> bool { h.free + h.sold == 1 }

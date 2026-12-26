@@ -1,96 +1,130 @@
 namespace tla_blood
 
-/// Node kinds. One flat arena holds the whole tree, and index 0 means "absent".
+/// Node kinds. One flat arena holds every file, and index 0 means "absent".
 @derive(Copy, Eq)
 pub enum K {
     Nil
-    Num
+    Int
     Str
     Bool
-    Null
-    Undef
+    Unit
     Id
+    /// `.Name`, `.Name(x)` or `.Name { f: x }`. `n` is 0, 1 or 2.
+    Dot
     Arr
-    Obj
-    Prop
-    Spread
-    Fn
+    Tup
+    Rec
+    Field
+    Closure
     Param
     Call
     Member
     Index
-    New
+    Range
     Un
-    Upd
     Bin
-    Log
-    Cond
+    Is
+    Mut
+    Ask
+    Try
+    Catch
+    Arm
+    Block
+    Let
     Assign
-    Var
-    Decl
-    Func
-    Ret
     If
-    For
-    ForOf
+    Match
     While
-    DoWhile
+    Loop
+    For
+    Return
     Break
     Continue
-    Throw
-    Try
-    Block
-    Expr
-    Switch
+    Fail
+    Defer
+    Assert
+    PWild
+    PBind
+    PLit
+    PCase
+    PTup
+    POr
+    Type
+    Fn
+    Struct
+    Enum
     Case
-    TLit
-    TUnion
-    TName
-    TArr
-    TTuple
-    TObj
-    TProp
-    TOther
+    Refined
+    Const
 }
 
 pub struct Node {
     pub k: K
     pub line: u64
     pub s: str = ""
-    pub num: f64 = 0.0
-    /// A small flag whose meaning depends on `k`.
     pub n: u64 = 0
     pub a: u64 = 0
     pub b: u64 = 0
     pub c: u64 = 0
     pub kids: Vec<u64> = []
+    /// The namespace a definition belongs to.
+    pub ns: str = ""
 }
 
 pub struct Prog {
     pub nodes: Vec<Node>
-    pub types: Map<str, u64>
-    /// Top-level statements, in order.
-    pub top: Vec<u64>
-    pub exports: Vec<str>
+    /// Definitions by full name.
+    pub defs: Map<str, u64>
+    /// Definitions that didn't parse, and why. That matters only if something uses them.
+    pub broken: Map<str, str>
+    /// The answers given for outside calls, as expression nodes.
+    pub any: Map<str, u64>
+    /// Definitions of the last file, in order: the model.
+    pub model: Vec<u64>
 }
 
 pub struct Parser {
     toks: Vec<Tok>
-    i: u64
+    i: u64 = 0
+    ns: str = ""
+    file: str = ""
+    /// A `{` after a name opens a body here, not a struct literal.
+    head: bool = false
     g: Prog
 }
 
-pub fn parse(src: str) -> Prog fails { Fault } {
-    let toks = lex(src)?
-    let p = Parser {
-        toks: move toks,
-        i: 0,
-        g: Prog { nodes: [Node { k: .Nil, line: 0 }], types: Map.new(), top: [], exports: [] },
-    }
-    while !(p.toks[p.i].t == T.End) {
-        top_item(mut p)?
+pub fn Prog.new() -> Prog {
+    Prog { nodes: [Node { k: .Nil, line: 0 }], defs: Map.new(), broken: Map.new(), any: Map.new(), model: [] }
+}
+
+/// Adds one file to `g`.
+pub fn add_file(move g: Prog, src: str, file: str) -> Prog fails { Fault } {
+    let (toks, any) = lex(src) catch { e => fail Fault { why: e.why, msg: "$file ${e.msg}" } }
+    let p = Parser { toks: move toks, file: file.clone(), g: move g }
+    p.g.model.clear()
+    while !(p.toks[p.i].t == T.End) { item(mut p) }
+    for a in any {
+        let (more, _) = lex(a.text)?
+        p.toks = move more
+        p.i = 0
+        let kids: Vec<u64> = []
+        while !(p.toks[p.i].t == T.End) {
+            kids.push(answer(mut p) catch { e => fail Fault { why: e.why, msg: "$file line ${a.line}: in tla-any: ${e.msg}" } })
+            if !eat(mut p, "|") { break }
+        }
+        if !(p.toks[p.i].t == T.End) || kids.len() == 0 { fail Fault { why: .Unsupported, msg: "$file line ${a.line}: this tla-any line doesn't parse" } }
+        let n = add(mut p, Node { k: .Arr, line: a.line, kids })
+        p.g.any.insert(a.name.clone(), n)
     }
     p.g
+}
+
+/// One answer of a `tla-any` line. `|` separates answers here, so it isn't an operator.
+priv fn answer(mut p: Parser) -> u64 fails { Fault } {
+    let line = line_of(p)
+    if !eat(mut p, "fail") { return binary(mut p, 7)? }
+    let a = binary(mut p, 7)?
+    add(mut p, Node { k: .Fail, line, a })
 }
 
 priv fn add(mut p: Parser, move n: Node) -> u64 {
@@ -100,7 +134,6 @@ priv fn add(mut p: Parser, move n: Node) -> u64 {
 
 priv fn line_of(p: Parser) -> u64 { p.toks[p.i].line }
 
-/// The next token is this operator or word.
 priv fn at(p: Parser, s: str) -> bool { at_off(p, 0, s) }
 
 priv fn at_off(p: Parser, off: u64, s: str) -> bool {
@@ -109,476 +142,429 @@ priv fn at_off(p: Parser, off: u64, s: str) -> bool {
 }
 
 priv fn eat(mut p: Parser, s: str) -> bool {
-    if at(p, s) {
-        p.i += 1
-        true
-    } else {
-        false
-    }
+    let yes = at(p, s)
+    if yes { p.i += 1 }
+    yes
 }
 
+priv fn wrong(p: Parser) -> Fault { unsupported(line_of(p), "`${p.toks[p.i].s}` is not supported here") }
+
 priv fn need(mut p: Parser, s: str) fails { Fault } {
-    if !eat(mut p, s) {
-        fail unsupported(line_of(p), "expected `$s`, found `${p.toks[p.i].s}`")
-    }
+    if !eat(mut p, s) { fail unsupported(line_of(p), "expected `$s`, found `${p.toks[p.i].s}`") }
 }
 
 priv fn word(mut p: Parser) -> str fails { Fault } {
-    if !(p.toks[p.i].t == T.Id) {
-        fail unsupported(line_of(p), "expected a name, found `${p.toks[p.i].s}`")
-    }
+    if !(p.toks[p.i].t == T.Id) { fail wrong(p) }
     p.i += 1
     p.toks[p.i - 1].s.clone()
 }
 
-priv fn end_stmt(mut p: Parser) fails { Fault } {
-    if eat(mut p, ";") { return }
-    if at(p, "}") || p.toks[p.i].nl { return }
-    fail unsupported(line_of(p), "unexpected `${p.toks[p.i].s}`")
-}
-
-priv fn top_item(mut p: Parser) fails { Fault } {
-    let line = line_of(p)
-    if eat(mut p, ";") { return }
-    if at(p, "import") { fail unsupported(line, "`import` is not supported yet: put the model in one file") }
-    let exported = eat(mut p, "export")
-    if exported && (at(p, "{") || at(p, "default") || at(p, "*")) {
-        fail unsupported(line, "only `export const`, `export let`, `export function` and `export type` are supported")
-    }
-    let is_type = at(p, "type") && p.toks[p.i + 1].t == T.Id
-    if is_type || at(p, "interface") {
-        p.i += 1
-        let name = word(mut p)?
-        if at(p, "<") || at(p, "extends") { fail unsupported(line, "generic and extended types are not supported yet") }
-        if is_type { need(mut p, "=")? }
-        let t = ty(mut p)?
-        eat(mut p, ";")
-        p.g.types.insert(name, t)
-        return
-    }
-    let s = stmt(mut p)?
-    if exported {
-        if p.g.nodes[s].k == K.Func {
-            let name = p.g.nodes[s].s.clone()
-            p.g.exports.push(name)
-        } else if p.g.nodes[s].k == K.Var {
-            for j in 0..p.g.nodes[s].kids.len() {
-                let d = p.g.nodes[s].kids[j]
-                let name = p.g.nodes[p.g.nodes[d].a].s.clone()
-                p.g.exports.push(name)
-            }
-        } else {
-            fail unsupported(line, "this export is not supported")
-        }
-    }
-    p.g.top.push(s)
-}
-
-// Types
-
-priv fn ty(mut p: Parser) -> u64 fails { Fault } {
-    let line = line_of(p)
-    eat(mut p, "|")
-    let kids: Vec<u64> = [ty_post(mut p)?]
-    while eat(mut p, "|") {
-        kids.push(ty_post(mut p)?)
-    }
-    if at(p, "&") || at(p, "extends") {
-        add(mut p, Node { k: .TOther, line, s: "an intersection or conditional type" })
-        fail unsupported(line, "intersection and conditional types are not supported")
-    }
-    if kids.len() == 1 { return kids[0] }
-    add(mut p, Node { k: .TUnion, line, kids })
-}
-
-priv fn ty_post(mut p: Parser) -> u64 fails { Fault } {
-    let t = ty_atom(mut p)?
-    while at(p, "[") && !p.toks[p.i].nl {
-        let line = line_of(p)
-        p.i += 1
-        if !at(p, "]") { fail unsupported(line, "indexed access types are not supported") }
-        p.i += 1
-        t = add(mut p, Node { k: .TArr, line, a: t })
-    }
-    t
-}
-
-priv fn ty_atom(mut p: Parser) -> u64 fails { Fault } {
-    let line = line_of(p)
-    if eat(mut p, "readonly") { return ty_post(mut p)? }
-    if p.toks[p.i].t == T.Str || p.toks[p.i].t == T.Num || at(p, "-") || at(p, "true") || at(p, "false")
-        || at(p, "null") || at(p, "undefined") {
-        let e = unary(mut p)?
-        return add(mut p, Node { k: .TLit, line, a: e })
-    }
-    if at(p, "(") {
-        if is_arrow(p) {
-            skip_group(mut p)
-            need(mut p, "=>")?
-            ty(mut p)?
-            return add(mut p, Node { k: .TOther, line, s: "a function" })
-        }
-        p.i += 1
-        let t = ty(mut p)?
-        need(mut p, ")")?
-        return t
-    }
-    if eat(mut p, "[") {
-        let kids: Vec<u64> = []
-        while !at(p, "]") {
-            if at(p, "...") || at_off(p, 1, ":") { fail unsupported(line, "named and rest tuple elements are not supported") }
-            kids.push(ty(mut p)?)
-            if !eat(mut p, ",") { break }
-        }
-        need(mut p, "]")?
-        return add(mut p, Node { k: .TTuple, line, kids })
-    }
-    if eat(mut p, "{") {
-        let kids: Vec<u64> = []
-        while !at(p, "}") {
-            if at(p, "readonly") && !at_off(p, 1, ":") { p.i += 1 }
-            let at_line = line_of(p)
-            if at(p, "[") { fail unsupported(at_line, "index signatures are not supported: use Record<K, V>") }
-            let name = p.toks[p.i].s.clone()
-            p.i += 1
-            let n: u64 = if eat(mut p, "?") { 1 } else { 0 }
-            need(mut p, ":")?
-            let a = ty(mut p)?
-            kids.push(add(mut p, Node { k: .TProp, line: at_line, s: name, n, a }))
-            if !(eat(mut p, ";") || eat(mut p, ",")) && !at(p, "}") && !p.toks[p.i].nl {
-                fail unsupported(line_of(p), "unexpected `${p.toks[p.i].s}` in a type")
-            }
-        }
-        need(mut p, "}")?
-        return add(mut p, Node { k: .TObj, line, kids })
-    }
-    let name = word(mut p)?
-    if name == "typeof" || name == "keyof" || name == "infer" || name == "unique" {
-        fail unsupported(line, "`$name` types are not supported")
-    }
-    let kids: Vec<u64> = []
-    if eat(mut p, "<") {
-        while !at(p, ">") {
-            kids.push(ty(mut p)?)
-            if !eat(mut p, ",") { break }
-        }
-        need(mut p, ">")?
-    }
-    // A type predicate: `x is T`.
-    if at(p, "is") && !p.toks[p.i].nl {
-        p.i += 1
-        ty(mut p)?
-        return add(mut p, Node { k: .TName, line, s: "boolean" })
-    }
-    add(mut p, Node { k: .TName, line, s: name, kids })
-}
-
-// Statements
-
-priv fn block(mut p: Parser) -> u64 fails { Fault } {
-    let line = line_of(p)
-    need(mut p, "{")?
-    let kids: Vec<u64> = []
-    while !at(p, "}") {
-        if p.toks[p.i].t == T.End { fail unsupported(line, "this block never ends") }
-        if eat(mut p, ";") { continue }
-        kids.push(stmt(mut p)?)
-    }
-    p.i += 1
-    add(mut p, Node { k: .Block, line, kids })
-}
-
-priv fn stmt(mut p: Parser) -> u64 fails { Fault } {
-    let line = line_of(p)
-    if at(p, "{") { return block(mut p)? }
-    if at(p, "class") || at(p, "async") || at(p, "enum") || at(p, "namespace") || at(p, "declare") {
-        fail unsupported(line, "`${p.toks[p.i].s}` is not supported yet")
-    }
-    if at(p, "const") || at(p, "let") || at(p, "var") {
-        let v = var_decl(mut p)?
-        end_stmt(mut p)?
-        return v
-    }
-    if eat(mut p, "function") {
-        if at(p, "*") { fail unsupported(line, "generators are not supported") }
-        let name = word(mut p)?
-        let f = fn_rest(mut p, name, line)?
-        return add(mut p, Node { k: .Func, line, s: name, a: f })
-    }
-    if eat(mut p, "return") {
-        let a: u64 = 0
-        if !at(p, ";") && !at(p, "}") && !p.toks[p.i].nl { a = expr(mut p)? }
-        end_stmt(mut p)?
-        return add(mut p, Node { k: .Ret, line, a })
-    }
-    if eat(mut p, "throw") {
-        let a = expr(mut p)?
-        end_stmt(mut p)?
-        return add(mut p, Node { k: .Throw, line, a })
-    }
-    if at(p, "break") || at(p, "continue") {
-        let k = if at(p, "break") { K.Break } else { K.Continue }
-        p.i += 1
-        end_stmt(mut p)?
-        return add(mut p, Node { k, line })
-    }
-    if eat(mut p, "if") {
-        need(mut p, "(")?
-        let a = expr(mut p)?
-        need(mut p, ")")?
-        let b = stmt(mut p)?
-        eat(mut p, ";")
-        let c: u64 = 0
-        if eat(mut p, "else") { c = stmt(mut p)? }
-        return add(mut p, Node { k: .If, line, a, b, c })
-    }
-    if eat(mut p, "while") {
-        need(mut p, "(")?
-        let a = expr(mut p)?
-        need(mut p, ")")?
-        let b = stmt(mut p)?
-        return add(mut p, Node { k: .While, line, a, b })
-    }
-    if eat(mut p, "do") {
-        let b = stmt(mut p)?
-        eat(mut p, ";")
-        need(mut p, "while")?
-        need(mut p, "(")?
-        let a = expr(mut p)?
-        need(mut p, ")")?
-        eat(mut p, ";")
-        return add(mut p, Node { k: .DoWhile, line, a, b })
-    }
-    if eat(mut p, "for") { return for_rest(mut p, line)? }
-    if eat(mut p, "try") {
-        let a = block(mut p)?
-        let b: u64 = 0
-        let c: u64 = 0
-        let kids: Vec<u64> = []
-        if eat(mut p, "catch") {
-            if eat(mut p, "(") {
-                b = primary(mut p)?
-                if eat(mut p, ":") { ty(mut p)? }
-                need(mut p, ")")?
-            }
-            c = block(mut p)?
-        }
-        if eat(mut p, "finally") { kids.push(block(mut p)?) }
-        return add(mut p, Node { k: .Try, line, a, b, c, kids })
-    }
-    if eat(mut p, "switch") {
-        need(mut p, "(")?
-        let a = expr(mut p)?
-        need(mut p, ")")?
-        need(mut p, "{")?
-        let kids: Vec<u64> = []
-        while !eat(mut p, "}") {
-            let at_line = line_of(p)
-            let t: u64 = 0
-            if !eat(mut p, "default") {
-                need(mut p, "case")?
-                t = expr(mut p)?
-            }
-            need(mut p, ":")?
-            let body: Vec<u64> = []
-            while !at(p, "case") && !at(p, "default") && !at(p, "}") {
-                if eat(mut p, ";") { continue }
-                body.push(stmt(mut p)?)
-            }
-            kids.push(add(mut p, Node { k: .Case, line: at_line, a: t, kids: body }))
-        }
-        return add(mut p, Node { k: .Switch, line, a, kids })
-    }
-    if p.toks[p.i].t == T.Id && at_off(p, 1, ":") { fail unsupported(line, "labels are not supported") }
-    let a = expr(mut p)?
-    end_stmt(mut p)?
-    add(mut p, Node { k: .Expr, line, a })
-}
-
-priv fn var_decl(mut p: Parser) -> u64 fails { Fault } {
-    let line = line_of(p)
+priv fn dotted(mut p: Parser) -> str fails { Fault } {
     let s = word(mut p)?
-    let kids: Vec<u64> = []
-    while true {
-        let at_line = line_of(p)
-        let a = primary(mut p)?
-        eat(mut p, "!")
-        let c: u64 = 0
-        let b: u64 = 0
-        if eat(mut p, ":") { c = ty(mut p)? }
-        if eat(mut p, "=") { b = assign(mut p)? }
-        kids.push(add(mut p, Node { k: .Decl, line: at_line, a, b, c }))
-        if !eat(mut p, ",") { break }
+    while at(p, ".") && p.toks[p.i + 1].t == T.Id {
+        p.i += 1
+        s.push(".")
+        s.push(word(mut p)?)
     }
-    add(mut p, Node { k: .Var, line, s, kids })
+    s
 }
 
-priv fn for_rest(mut p: Parser, line: u64) -> u64 fails { Fault } {
-    if at(p, "await") { fail unsupported(line, "`for await` is not supported") }
-    need(mut p, "(")?
-    let a: u64 = 0
-    if at(p, "const") || at(p, "let") || at(p, "var") {
-        a = var_decl(mut p)?
-        if at(p, "in") { fail unsupported(line, "`for in` is not supported: use Object.keys") }
-        if eat(mut p, "of") {
-            let b = expr(mut p)?
-            need(mut p, ")")?
-            let c = stmt(mut p)?
-            let pattern = p.g.nodes[p.g.nodes[a].kids[0]].a
-            return add(mut p, Node { k: .ForOf, line, a: pattern, b, c })
-        }
-    } else if !at(p, ";") {
-        a = expr(mut p)?
-    }
-    need(mut p, ";")?
-    let b: u64 = 0
-    if !at(p, ";") { b = expr(mut p)? }
-    need(mut p, ";")?
-    let c: u64 = 0
-    if !at(p, ")") { c = expr(mut p)? }
-    need(mut p, ")")?
-    let body = stmt(mut p)?
-    add(mut p, Node { k: .For, line, a, b, c, kids: [body] })
+priv fn is_upper(s: str) -> bool { s.len() > 0 && s.byte(0) >= 'A' && s.byte(0) <= 'Z' }
+
+/// The part after the last dot.
+pub fn last_of(s: str) -> str from {} {
+    let i = s.len()
+    while i > 0 && s.byte(i - 1) != '.' { i -= 1 }
+    s[i..].clone()
 }
 
-/// `(params): Type { body }`, after the function's name.
-priv fn fn_rest(mut p: Parser, name: str, line: u64) -> u64 fails { Fault } {
-    if at(p, "<") { fail unsupported(line, "generic functions are not supported yet") }
-    let kids = params(mut p)?
-    let b: u64 = 0
-    if eat(mut p, ":") { b = ty(mut p)? }
-    let a = block(mut p)?
-    add(mut p, Node { k: .Fn, line, s: name.clone(), kids, a, b })
-}
+// Definitions
 
-priv fn params(mut p: Parser) -> Vec<u64> fails { Fault } {
-    let out: Vec<u64> = []
-    need(mut p, "(")?
-    while !at(p, ")") {
-        let line = line_of(p)
-        let n: u64 = if eat(mut p, "...") { 1 } else { 0 }
-        let a = primary(mut p)?
-        if eat(mut p, "?") { n = 2 }
-        let c: u64 = 0
-        let b: u64 = 0
-        if eat(mut p, ":") { c = ty(mut p)? }
-        if eat(mut p, "=") { b = assign(mut p)? }
-        out.push(add(mut p, Node { k: .Param, line, a, b, c, n }))
-        if !eat(mut p, ",") { break }
-    }
-    need(mut p, ")")?
-    out
-}
-
-// Expressions
-
-priv fn expr(mut p: Parser) -> u64 fails { Fault } {
-    let e = assign(mut p)?
-    if at(p, ",") { fail unsupported(line_of(p), "the comma operator is not supported") }
-    e
-}
+const STARTS: str = "fn struct enum type const test trait impl service layer bundle extern linear pub priv namespace"
 
 priv fn skip_group(mut p: Parser) {
     let depth: u64 = 0
     while !(p.toks[p.i].t == T.End) {
         if at(p, "(") || at(p, "[") || at(p, "{") { depth += 1 }
-        if at(p, ")") || at(p, "]") || at(p, "}") { depth -= 1 }
+        if at(p, ")") || at(p, "]") || at(p, "}") { depth = depth.saturating_sub(1) }
         p.i += 1
         if depth == 0 { return }
     }
 }
 
-/// Whether the `(` here opens an arrow function's parameters.
-priv fn is_arrow(p: Parser) -> bool {
-    let depth: u64 = 0
-    let i = p.i
-    while i < p.toks.len() {
-        let op = p.toks[i].t == T.Op
-        let s = p.toks[i].s.clone()
-        if op && (s == "(" || s == "[" || s == "{") { depth += 1 }
-        if op && (s == ")" || s == "]" || s == "}") {
-            depth -= 1
-            if depth == 0 { break }
+/// Moves to the next line that starts a definition.
+priv fn skip_item(mut p: Parser, from: u64) {
+    p.i = from + 1
+    while !(p.toks[p.i].t == T.End) {
+        if p.toks[p.i].nl {
+            if at(p, "@") { return }
+            for w in STARTS.split(" ") { if at(p, w) { return } }
         }
-        i += 1
+        if at(p, "(") || at(p, "[") || at(p, "{") { skip_group(mut p) } else { p.i += 1 }
     }
-    i += 1
-    if i >= p.toks.len() || !(p.toks[i].t == T.Op) { return false }
-    if p.toks[i].s == "=>" { return true }
-    if !(p.toks[i].s == ":") { return false }
-    // `(x): T =>`: a return type runs up to the arrow with no statement in between.
-    depth = 0
-    i += 1
-    while i < p.toks.len() {
-        let s = p.toks[i].s.clone()
-        if p.toks[i].t == T.Op {
-            if s == "=>" && depth == 0 { return true }
-            if s == "(" || s == "[" || s == "{" { depth += 1 }
-            if s == ")" || s == "]" || s == "}" {
-                if depth == 0 { return false }
-                depth -= 1
-            }
-            if depth == 0 && (s == ";" || s == "," || s == "=" || s == "?" || s == ":") { return false }
-        }
-        i += 1
-    }
-    false
 }
 
-priv fn arrow_body(mut p: Parser, kids: Vec<u64>, b: u64, line: u64) -> u64 fails { Fault } {
-    need(mut p, "=>")?
-    if at(p, "{") {
-        let a = block(mut p)?
-        return add(mut p, Node { k: .Fn, line, kids: kids.clone(), a, b })
+priv fn item(mut p: Parser) {
+    while at(p, "@") {
+        p.i += 1
+        let _ = try dotted(mut p)
+        if at(p, "(") { skip_group(mut p) }
     }
-    let a = assign(mut p)?
-    add(mut p, Node { k: .Fn, line, kids: kids.clone(), a, b, n: 1 })
+    if eat(mut p, ";") { return }
+    let from = p.i
+    if !eat(mut p, "pub") { eat(mut p, "priv") }
+    eat(mut p, "linear")
+    if eat(mut p, "namespace") {
+        p.ns = dotted(mut p) ?? ""
+        return
+    }
+    let what = p.toks[p.i].s.clone()
+    let known = what == "fn" || what == "struct" || what == "enum" || what == "type" || what == "const"
+    if !known {
+        skip_item(mut p, p.i)
+        return
+    }
+    p.i += 1
+    let name = dotted(mut p) ?? "?"
+    let full = if p.ns == "" { name.clone() } else { "${p.ns}.$name" }
+    p.head = false
+    let got = try define(mut p, what, full)
+    match got {
+        .Ok(n) => {
+            p.g.nodes[n].ns = p.ns.clone()
+            // Whether the definition is `pub`.
+            if p.toks[from].s == "pub" { p.g.nodes[n].n = 1 }
+            p.g.defs.insert(full.clone(), n)
+            p.g.model.push(n)
+        }
+        .Err(e) => {
+            p.g.broken.insert(full, "${p.file} ${e.msg}")
+            skip_item(mut p, from)
+        }
+    }
 }
 
-priv fn assign(mut p: Parser) -> u64 fails { Fault } {
+priv fn define(mut p: Parser, what: str, full: str) -> u64 fails { Fault } {
     let line = line_of(p)
-    if at(p, "async") || at(p, "await") || at(p, "yield") {
-        fail unsupported(line, "`${p.toks[p.i].s}` is not supported yet: model each step as its own action")
-    }
-    if p.toks[p.i].t == T.Id && at_off(p, 1, "=>") {
-        let a = primary(mut p)?
-        let q = add(mut p, Node { k: .Param, line, a })
-        return arrow_body(mut p, [q], 0, line)?
-    }
-    if at(p, "(") && is_arrow(p) {
-        let kids = params(mut p)?
-        let b: u64 = 0
-        if eat(mut p, ":") { b = ty(mut p)? }
-        return arrow_body(mut p, kids, b, line)?
-    }
-    let left = binary(mut p, 0)?
-    if eat(mut p, "?") {
-        let b = assign(mut p)?
+    if what == "fn" { return fn_def(mut p, full, line)? }
+    if at(p, "<") { type_args(mut p)? }
+    if what == "const" {
         need(mut p, ":")?
-        let c = assign(mut p)?
-        return add(mut p, Node { k: .Cond, line, a: left, b, c })
+        let c = ty(mut p)?
+        need(mut p, "=")?
+        let a = expr(mut p)?
+        return add(mut p, Node { k: .Const, line, s: full.clone(), a, c })
     }
-    if p.toks[p.i].t == T.Op {
-        for op in "= += -= *= /= %= **= &&= ||= ??=".split(" ") {
-            if at(p, op) {
-                p.i += 1
-                let b = assign(mut p)?
-                let cut = op.len() - 1
-                return add(mut p, Node { k: .Assign, line, s: op[0..cut].clone(), a: left, b })
+    if what == "type" {
+        need(mut p, "=")?
+        let c = ty(mut p)?
+        let a: u64 = 0
+        if eat(mut p, "where") { a = expr(mut p)? }
+        return add(mut p, Node { k: .Refined, line, s: full.clone(), a, c })
+    }
+    if what == "struct" {
+        let kids = fields(mut p)?
+        return add(mut p, Node { k: .Struct, line, s: full.clone(), kids })
+    }
+    need(mut p, "{")?
+    let kids: Vec<u64> = []
+    while !eat(mut p, "}") {
+        let at_line = line_of(p)
+        let s = word(mut p)?
+        let of: Vec<u64> = []
+        if at(p, "{") {
+            of = fields(mut p)?
+        } else if eat(mut p, "(") {
+            while !eat(mut p, ")") {
+                let c = ty(mut p)?
+                of.push(add(mut p, Node { k: .Field, line: at_line, c }))
+                eat(mut p, ",")
             }
+        }
+        kids.push(add(mut p, Node { k: .Case, line: at_line, s, kids: of }))
+        eat(mut p, ",")
+    }
+    add(mut p, Node { k: .Enum, line, s: full.clone(), kids })
+}
+
+priv fn fields(mut p: Parser) -> Vec<u64> fails { Fault } {
+    let out: Vec<u64> = []
+    need(mut p, "{")?
+    while !eat(mut p, "}") {
+        let line = line_of(p)
+        while at(p, "@") {
+            p.i += 1
+            dotted(mut p)?
+            if at(p, "(") { skip_group(mut p) }
+        }
+        if (at(p, "pub") || at(p, "priv")) && !at_off(p, 1, ":") { p.i += 1 }
+        let s = word(mut p)?
+        need(mut p, ":")?
+        let c = ty(mut p)?
+        let a: u64 = 0
+        if eat(mut p, "=") { a = expr(mut p)? }
+        out.push(add(mut p, Node { k: .Field, line, s, a, c }))
+        eat(mut p, ",")
+        eat(mut p, ";")
+    }
+    out
+}
+
+/// `a` is the body, `c` the result type, and `b` a block of `requires` clauses.
+priv fn fn_def(mut p: Parser, full: str, line: u64) -> u64 fails { Fault } {
+    if at(p, "<") { type_args(mut p)? }
+    need(mut p, "(")?
+    let kids: Vec<u64> = []
+    while !eat(mut p, ")") {
+        let at_line = line_of(p)
+        let n: u64 = if eat(mut p, "mut") { 1 } else { 0 }
+        eat(mut p, "move")
+        let s = word(mut p)?
+        need(mut p, ":")?
+        let c = ty(mut p)?
+        kids.push(add(mut p, Node { k: .Param, line: at_line, s, n, c }))
+        eat(mut p, ",")
+    }
+    let c: u64 = 0
+    if eat(mut p, "->") { c = ty(mut p)? }
+    let rules: Vec<u64> = []
+    while true {
+        if at(p, "needs") || at(p, "fails") || at(p, "from") {
+            p.i += 1
+            if at(p, "{") { skip_group(mut p) } else { dotted(mut p)? }
+        } else if eat(mut p, "requires") {
+            p.head = true
+            let a = expr(mut p)?
+            p.head = false
+            rules.push(add(mut p, Node { k: .Assert, line, a, s: "requires" }))
+        } else if at(p, "ensures") || at(p, "=") {
+            fail unsupported(line_of(p), "`${p.toks[p.i].s}` on a function is not supported")
+        } else {
+            break
+        }
+    }
+    let b = if rules.len() == 0 { 0 } else { add(mut p, Node { k: .Block, line, kids: rules }) }
+    let a = block(mut p)?
+    add(mut p, Node { k: .Fn, line, s: full.clone(), a, b, c, kids })
+}
+
+// Types
+
+priv fn type_args(mut p: Parser) -> Vec<u64> fails { Fault } {
+    let out: Vec<u64> = []
+    need(mut p, "<")?
+    while !eat(mut p, ">") {
+        if p.toks[p.i].t == T.Int { p.i += 1 } else { out.push(ty(mut p)?) }
+        // A bound, as in `<T: Eq + Hash>`.
+        if eat(mut p, ":") {
+            eat(mut p, "?")
+            dotted(mut p)?
+            while eat(mut p, "+") { dotted(mut p)? }
+        }
+        if !eat(mut p, ",") && !at(p, ">") { fail wrong(p) }
+    }
+    out
+}
+
+priv fn ty(mut p: Parser) -> u64 fails { Fault } {
+    let line = line_of(p)
+    while at(p, "view") || at(p, "mut") || at(p, "move") || at(p, "dyn") { p.i += 1 }
+    let t: u64 = 0
+    if eat(mut p, "(") {
+        let kids: Vec<u64> = []
+        while !eat(mut p, ")") {
+            kids.push(ty(mut p)?)
+            if !eat(mut p, ",") && !at(p, ")") { fail wrong(p) }
+        }
+        t = if kids.len() == 1 { kids[0] } else { add(mut p, Node { k: .Type, line, s: "()", kids }) }
+    } else if eat(mut p, "[") {
+        let a = ty(mut p)?
+        if eat(mut p, ";") { expr(mut p)? }
+        need(mut p, "]")?
+        t = add(mut p, Node { k: .Type, line, s: "Vec", kids: [a] })
+    } else {
+        let s = dotted(mut p)?
+        let kids: Vec<u64> = []
+        if s == "fn" && at(p, "(") {
+            ty(mut p)?
+        } else if at(p, "<") {
+            kids = type_args(mut p)?
+        }
+        t = add(mut p, Node { k: .Type, line, s, kids, ns: p.ns.clone() })
+    }
+    if eat(mut p, "->") {
+        ty(mut p)?
+        while at(p, "from") || at(p, "fails") {
+            p.i += 1
+            if at(p, "{") { skip_group(mut p) } else { dotted(mut p)? }
+        }
+        return add(mut p, Node { k: .Type, line, s: "fn" })
+    }
+    t
+}
+
+// Blocks and statements
+
+priv fn block(mut p: Parser) -> u64 fails { Fault } {
+    let line = line_of(p)
+    let head = p.head
+    p.head = false
+    need(mut p, "{")?
+    let kids: Vec<u64> = []
+    // `n` is 1 when the last line has a value, and 0 after a trailing `;`.
+    let n: u64 = 0
+    while !eat(mut p, "}") {
+        if p.toks[p.i].t == T.End { fail unsupported(line, "this block never ends") }
+        if eat(mut p, ";") {
+            n = 0
+            continue
+        }
+        kids.push(stmt(mut p)?)
+        n = 1
+        if !at(p, ";") && !at(p, "}") && !p.toks[p.i].nl { fail wrong(p) }
+    }
+    p.head = head
+    add(mut p, Node { k: .Block, line, kids, n })
+}
+
+priv fn stmt(mut p: Parser) -> u64 fails { Fault } {
+    let line = line_of(p)
+    if at(p, "let") && !at_off(p, 1, ".") || at(p, "let") {
+        p.i += 1
+        let a = pattern(mut p)?
+        let c: u64 = 0
+        if eat(mut p, ":") { c = ty(mut p)? }
+        need(mut p, "=")?
+        let b = expr(mut p)?
+        let kids: Vec<u64> = []
+        if eat(mut p, "else") { kids.push(block(mut p)?) }
+        return add(mut p, Node { k: .Let, line, a, b, c, kids })
+    }
+    if at(p, "defer") || at(p, "errdefer") {
+        let n: u64 = if at(p, "errdefer") { 1 } else { 0 }
+        p.i += 1
+        let a = expr(mut p)?
+        return add(mut p, Node { k: .Defer, line, a, n })
+    }
+    if eat(mut p, "assert") {
+        let a = expr(mut p)?
+        return add(mut p, Node { k: .Assert, line, a, s: "assert" })
+    }
+    expr(mut p)?
+}
+
+// Patterns
+
+priv fn pattern(mut p: Parser) -> u64 fails { Fault } {
+    let line = line_of(p)
+    let kids: Vec<u64> = [pattern_one(mut p)?]
+    while eat(mut p, "|") { kids.push(pattern_one(mut p)?) }
+    if kids.len() == 1 { kids[0] } else { add(mut p, Node { k: .POr, line, kids }) }
+}
+
+priv fn pattern_one(mut p: Parser) -> u64 fails { Fault } {
+    let line = line_of(p)
+    eat(mut p, "move")
+    if eat(mut p, "_") { return add(mut p, Node { k: .PWild, line }) }
+    if eat(mut p, "(") {
+        let kids: Vec<u64> = []
+        while !eat(mut p, ")") {
+            kids.push(pattern(mut p)?)
+            if !eat(mut p, ",") && !at(p, ")") { fail wrong(p) }
+        }
+        return if kids.len() == 1 { kids[0] } else { add(mut p, Node { k: .PTup, line, kids }) }
+    }
+    if p.toks[p.i].t == T.Int || p.toks[p.i].t == T.Str || at(p, "-") || at(p, "true") || at(p, "false") {
+        let a = unary(mut p)?
+        return add(mut p, Node { k: .PLit, line, a })
+    }
+    let lead = eat(mut p, ".")
+    let s = dotted(mut p)?
+    if !lead && !s.contains(".") && !is_upper(s) { return add(mut p, Node { k: .PBind, line, s }) }
+    let kids: Vec<u64> = []
+    let n: u64 = 0
+    if at(p, "(") && !p.toks[p.i].nl {
+        p.i += 1
+        n = 1
+        while !eat(mut p, ")") {
+            if !eat(mut p, "..") { kids.push(pattern(mut p)?) }
+            if !eat(mut p, ",") && !at(p, ")") { fail wrong(p) }
+        }
+    } else if at(p, "{") && !p.head {
+        p.i += 1
+        n = 2
+        while !eat(mut p, "}") {
+            if !eat(mut p, "..") {
+                let at_line = line_of(p)
+                let f = word(mut p)?
+                let a = if eat(mut p, ":") { pattern(mut p)? } else { add(mut p, Node { k: .PBind, line: at_line, s: f.clone() }) }
+                kids.push(add(mut p, Node { k: .Field, line: at_line, s: f, a }))
+            }
+            if !eat(mut p, ",") && !at(p, "}") { fail wrong(p) }
+        }
+    }
+    add(mut p, Node { k: .PCase, line, s, kids, n, ns: p.ns.clone() })
+}
+
+// Expressions
+
+priv fn expr(mut p: Parser) -> u64 fails { Fault } {
+    let line = line_of(p)
+    let left = catches(mut p)?
+    for op in "= += -= *= /= %= |= &= ^= <<= >>=".split(" ") {
+        if at(p, op) && !p.toks[p.i].nl {
+            p.i += 1
+            let b = expr(mut p)?
+            let end = op.len() - 1
+            return add(mut p, Node { k: .Assign, line, s: op[0..end].clone(), a: left, b })
         }
     }
     left
 }
 
+priv fn catches(mut p: Parser) -> u64 fails { Fault } {
+    let e = binary(mut p, 0)?
+    while at(p, "catch") {
+        let line = line_of(p)
+        p.i += 1
+        let kids = arms(mut p)?
+        e = add(mut p, Node { k: .Catch, line, a: e, kids })
+    }
+    e
+}
+
+priv fn arms(mut p: Parser) -> Vec<u64> fails { Fault } {
+    let head = p.head
+    p.head = false
+    need(mut p, "{")?
+    let out: Vec<u64> = []
+    while !eat(mut p, "}") {
+        let line = line_of(p)
+        let a = pattern(mut p)?
+        let b: u64 = 0
+        if eat(mut p, "if") { b = expr(mut p)? }
+        need(mut p, "=>")?
+        // `_ => ?` raises the failure again.
+        let c = if eat(mut p, "?") { 0 } else { expr(mut p)? }
+        out.push(add(mut p, Node { k: .Arm, line, a, b, c }))
+        eat(mut p, ",")
+    }
+    p.head = head
+    out
+}
+
+/// Binding strength of the operator here, or 0.
 priv fn level(p: Parser) -> u64 {
-    if p.toks[p.i].t == T.Id { return if at(p, "in") || at(p, "instanceof") { 5 } else { 0 } }
-    if !(p.toks[p.i].t == T.Op) { return 0 }
-    let rows: Vec<str> = ["??", "||", "&&", "=== !== == !=", "< <= > >=", "+ -", "* / %", "**"]
+    let t = p.toks[p.i].t
+    if t == T.Id { return if at(p, "is") { 4 } else { 0 } }
+    if !(t == T.Op) { return 0 }
+    // At the start of a line, `-x` or `*x` written tight is a new statement.
+    if p.toks[p.i].nl && !p.toks[p.i].gap { return 0 }
+    let rows: Vec<str> = ["??", "||", "&&", "is", "== !=", "< <= > >=", "|", "^", "&", "<<", "+ - ++", "* / %"]
+    // `>>` arrives as two tokens, so that `Vec<Vec<T>>` closes.
+    if at(p, ">") && !p.toks[p.i].gap && at_off(p, 1, ">") { return 10 }
     for i in 0..rows.len() {
-        for op in rows[i].split(" ") {
-            if p.toks[p.i].s == op { return i + 1 }
-        }
+        for op in rows[i].split(" ") { if at(p, op) { return i + 1 } }
     }
     0
 }
@@ -587,113 +573,180 @@ priv fn binary(mut p: Parser, min: u64) -> u64 fails { Fault } {
     let left = unary(mut p)?
     while true {
         let line = line_of(p)
-        if at(p, "as") && !p.toks[p.i].nl {
-            p.i += 1
-            if !eat(mut p, "const") { ty(mut p)? }
-            continue
-        }
-        if at(p, "satisfies") && !p.toks[p.i].nl {
-            p.i += 1
-            ty(mut p)?
-            continue
-        }
         let l = level(p)
         if l == 0 || l <= min { break }
         let s = p.toks[p.i].s.clone()
         p.i += 1
-        // `**` is right-associative.
-        let right = binary(mut p, if l == 8 { 7 } else { l })?
-        let k = if l <= 3 { K.Log } else { K.Bin }
-        left = add(mut p, Node { k, line, s, a: left, b: right })
+        if l == 10 && s == ">" {
+            p.i += 1
+            s = ">>"
+        }
+        if l == 4 {
+            let b = pattern(mut p)?
+            left = add(mut p, Node { k: .Is, line, a: left, b })
+            continue
+        }
+        // `??` is right-associative, and may be followed by `return`, `continue` or `fail`.
+        let b = binary(mut p, if l == 1 { 0 } else { l })?
+        left = add(mut p, Node { k: .Bin, line, s, a: left, b })
     }
     left
 }
 
+priv fn starts_value(p: Parser) -> bool {
+    !(p.toks[p.i].nl || p.toks[p.i].t == T.End || at(p, "}") || at(p, ")") || at(p, ",") || at(p, ";") || at(p, "]"))
+}
+
 priv fn unary(mut p: Parser) -> u64 fails { Fault } {
     let line = line_of(p)
-    for op in "! - + typeof void delete".split(" ") {
+    for op in "! - ~".split(" ") {
         if at(p, op) {
             p.i += 1
             let a = unary(mut p)?
             return add(mut p, Node { k: .Un, line, s: op.clone(), a })
         }
     }
-    if at(p, "++") || at(p, "--") {
-        let s = p.toks[p.i].s.clone()
-        p.i += 1
+    if eat(mut p, "move") { return unary(mut p)? }
+    if eat(mut p, "mut") {
         let a = unary(mut p)?
-        return add(mut p, Node { k: .Upd, line, s, a, n: 1 })
+        return add(mut p, Node { k: .Mut, line, a })
     }
-    let e = postfix(mut p)?
-    if (at(p, "++") || at(p, "--")) && !p.toks[p.i].nl {
-        let s = p.toks[p.i].s.clone()
-        p.i += 1
-        return add(mut p, Node { k: .Upd, line, s, a: e })
+    if eat(mut p, "try") {
+        let a = if at(p, "{") { block(mut p)? } else { unary(mut p)? }
+        // `try { .. } catch { .. }` is the block with its handlers.
+        if at(p, "catch") { return a }
+        return add(mut p, Node { k: .Try, line, a })
     }
-    e
+    if eat(mut p, "return") {
+        let a = if starts_value(p) { expr(mut p)? } else { 0 }
+        return add(mut p, Node { k: .Return, line, a })
+    }
+    if eat(mut p, "break") {
+        let a = if starts_value(p) { expr(mut p)? } else { 0 }
+        return add(mut p, Node { k: .Break, line, a })
+    }
+    if eat(mut p, "continue") {
+        let kids: Vec<u64> = []
+        let n: u64 = 0
+        if at(p, "(") && !p.toks[p.i].nl {
+            kids = args(mut p)?
+            n = 1
+        }
+        return add(mut p, Node { k: .Continue, line, kids, n })
+    }
+    if eat(mut p, "fail") {
+        let a = expr(mut p)?
+        return add(mut p, Node { k: .Fail, line, a })
+    }
+    links(mut p, primary(mut p)?)?
 }
 
 priv fn args(mut p: Parser) -> Vec<u64> fails { Fault } {
+    let head = p.head
+    p.head = false
     let out: Vec<u64> = []
     need(mut p, "(")?
-    while !at(p, ")") {
-        let line = line_of(p)
-        if eat(mut p, "...") {
-            let a = assign(mut p)?
-            out.push(add(mut p, Node { k: .Spread, line, a }))
-        } else {
-            out.push(assign(mut p)?)
-        }
-        if !eat(mut p, ",") { break }
+    while !eat(mut p, ")") {
+        if p.toks[p.i].t == T.Id && at_off(p, 1, ":") { fail unsupported(line_of(p), "named arguments are not supported") }
+        out.push(expr(mut p)?)
+        if !eat(mut p, ",") && !at(p, ")") { fail wrong(p) }
     }
-    need(mut p, ")")?
+    p.head = head
     out
 }
 
-/// `n` is 1 on a link written `?.`.
-priv fn postfix(mut p: Parser) -> u64 fails { Fault } {
-    let line = line_of(p)
-    if eat(mut p, "new") {
-        let s = word(mut p)?
-        if at(p, "<") {
-            // Type arguments don't change what the constructor does.
-            p.i -= 1
-            ty_atom(mut p)?
+/// Skips `<T, U>` when it is a type argument list and not a comparison.
+priv fn try_type_args(mut p: Parser) {
+    if !at(p, "<") || p.toks[p.i].gap { return }
+    let from = p.i
+    let got = try type_args(mut p)
+    if !(got is .Ok(_)) || !(at(p, "(") || at(p, ".") || at(p, "{")) { p.i = from }
+}
+
+/// Whether the `{` here opens a closure: names, then `=>`.
+priv fn is_closure(p: Parser) -> bool {
+    if !at(p, "{") { return false }
+    let i = p.i + 1
+    let depth: u64 = 0
+    while i < p.toks.len() && i < p.i + 40 {
+        let s = p.toks[i].s.clone()
+        if p.toks[i].t == T.Op {
+            if s == "=>" && depth == 0 { return true }
+            if s == "(" { depth += 1 } else if s == ")" {
+                if depth == 0 { return false }
+                depth -= 1
+            } else if s == "{" || s == "}" || s == "=" || s == ";" { return false }
         }
-        let kids: Vec<u64> = []
-        if at(p, "(") { kids = args(mut p)? }
-        return links(mut p, add(mut p, Node { k: .New, line, s, kids }))?
+        if s == "match" || s == "if" || s == "let" { return false }
+        i += 1
     }
-    let e = primary(mut p)?
-    links(mut p, e)?
+    false
+}
+
+priv fn closure(mut p: Parser) -> u64 fails { Fault } {
+    let line = line_of(p)
+    need(mut p, "{")?
+    let kids: Vec<u64> = []
+    let paren = eat(mut p, "(")
+    while !at(p, "=>") && !at(p, ")") {
+        let n: u64 = if eat(mut p, "mut") { 1 } else { 0 }
+        eat(mut p, "move")
+        let s = word(mut p)?
+        let c: u64 = 0
+        if eat(mut p, ":") { c = ty(mut p)? }
+        kids.push(add(mut p, Node { k: .Param, line, s, n, c }))
+        eat(mut p, ",")
+    }
+    if paren {
+        need(mut p, ")")?
+        if eat(mut p, "->") { ty(mut p)? }
+    }
+    need(mut p, "=>")?
+    // The rest is a block whose `{` was the closure's.
+    p.i -= 1
+    p.toks[p.i].s = "{"
+    let a = block(mut p)?
+    add(mut p, Node { k: .Closure, line, kids, a })
 }
 
 priv fn links(mut p: Parser, start: u64) -> u64 fails { Fault } {
     let e = start
     while true {
         let line = line_of(p)
-        let n: u64 = 0
-        if eat(mut p, "?.") {
-            n = 1
-            if !at(p, "(") && !at(p, "[") {
-                let s = word(mut p)?
-                e = add(mut p, Node { k: .Member, line, s, a: e, n })
-                continue
-            }
-        }
-        if eat(mut p, ".") {
-            let s = word(mut p)?
+        let nl = p.toks[p.i].nl
+        if at(p, ".") {
+            // On a new line, `.name` goes on with the chain and `.Name` is a new value.
+            if nl && is_upper(p.toks[p.i + 1].s) { break }
+            p.i += 1
+            let s = p.toks[p.i].s.clone()
+            if p.toks[p.i].t == T.Int { s = "${p.toks[p.i].n}" } else if !(p.toks[p.i].t == T.Id) { fail wrong(p) }
+            p.i += 1
             e = add(mut p, Node { k: .Member, line, s, a: e })
-        } else if at(p, "[") && (n == 1 || !p.toks[p.i].nl) {
+            try_type_args(mut p)
+        } else if at(p, "?") && !nl {
             p.i += 1
-            let b = expr(mut p)?
+            e = add(mut p, Node { k: .Ask, line, a: e })
+        } else if at(p, "[") && !nl {
+            p.i += 1
+            let head = p.head
+            p.head = false
+            let b: u64 = 0
+            if at(p, "..") { b = range(mut p, 0, "]")? } else {
+                b = expr(mut p)?
+                if at(p, "..") || at(p, "..=") { b = range(mut p, b, "]")? }
+            }
+            p.head = head
             need(mut p, "]")?
-            e = add(mut p, Node { k: .Index, line, a: e, b, n })
-        } else if at(p, "(") && (n == 1 || !p.toks[p.i].nl) {
+            e = add(mut p, Node { k: .Index, line, a: e, b })
+        } else if at(p, "(") && !nl {
             let kids = args(mut p)?
-            e = add(mut p, Node { k: .Call, line, a: e, kids, n })
-        } else if at(p, "!") && !p.toks[p.i].nl {
-            p.i += 1
+            if !p.head && !p.toks[p.i].nl && is_closure(p) { kids.push(closure(mut p)?) }
+            e = add(mut p, Node { k: .Call, line, a: e, kids })
+        } else if !p.head && !nl && is_closure(p) {
+            let c = closure(mut p)?
+            e = add(mut p, Node { k: .Call, line, a: e, kids: [c] })
+        } else if at(p, "{") && !p.head && !nl && path_name(p, e) is .Some(name) && is_upper(last_of(name)) {
+            e = rec_literal(mut p, name, line)?
         } else {
             break
         }
@@ -701,90 +754,173 @@ priv fn links(mut p: Parser, start: u64) -> u64 fails { Fault } {
     e
 }
 
+/// The dotted name an `a.b.c` node spells.
+pub fn path_name(p: Parser, e: u64) -> Option<str> { node_path(p.g, e) }
+
+pub fn node_path(g: Prog, e: u64) -> Option<str> {
+    if g.nodes[e].k == K.Id { return .Some(g.nodes[e].s.clone()) }
+    if g.nodes[e].k == K.Member {
+        if node_path(g, g.nodes[e].a) is .Some(head) { return .Some("$head.${g.nodes[e].s}") }
+    }
+    .None
+}
+
+/// `b` is the value after `..`.
+priv fn rec_literal(mut p: Parser, name: str, line: u64) -> u64 fails { Fault } {
+    need(mut p, "{")?
+    let kids: Vec<u64> = []
+    let b: u64 = 0
+    while !eat(mut p, "}") {
+        let at_line = line_of(p)
+        if eat(mut p, "..") {
+            b = expr(mut p)?
+        } else {
+            let s = word(mut p)?
+            let a = if eat(mut p, ":") { expr(mut p)? } else { add(mut p, Node { k: .Id, line: at_line, s: s.clone() }) }
+            kids.push(add(mut p, Node { k: .Field, line: at_line, s, a }))
+        }
+        if !eat(mut p, ",") && !at(p, "}") && !p.toks[p.i].nl { fail wrong(p) }
+    }
+    add(mut p, Node { k: .Rec, line, s: name.clone(), kids, b, ns: p.ns.clone() })
+}
+
+priv fn range(mut p: Parser, a: u64, close: str) -> u64 fails { Fault } {
+    let line = line_of(p)
+    let n: u64 = if at(p, "..=") { 1 } else { 0 }
+    p.i += 1
+    let b = if at(p, close) { 0 } else { binary(mut p, 0)? }
+    add(mut p, Node { k: .Range, line, a, b, n })
+}
+
+/// An expression followed by a body, where `{` can't open a literal.
+priv fn header(mut p: Parser) -> u64 fails { Fault } {
+    let was = p.head
+    p.head = true
+    let e = expr(mut p)?
+    if at(p, "..") || at(p, "..=") { e = range(mut p, e, "{")? }
+    p.head = was
+    e
+}
+
+priv fn if_rest(mut p: Parser, line: u64) -> u64 fails { Fault } {
+    let a = header(mut p)?
+    let b = block(mut p)?
+    let c: u64 = 0
+    if eat(mut p, "else") {
+        let at_line = line_of(p)
+        c = if eat(mut p, "if") { if_rest(mut p, at_line)? } else { block(mut p)? }
+    }
+    add(mut p, Node { k: .If, line, a, b, c })
+}
+
 priv fn primary(mut p: Parser) -> u64 fails { Fault } {
     let line = line_of(p)
     let t = p.toks[p.i].t
     let s = p.toks[p.i].s.clone()
+    let n = p.toks[p.i].n
+    if t == T.Op && s == "{" { return if is_closure(p) { closure(mut p)? } else { block(mut p)? } }
     p.i += 1
-    if t == T.Num {
-        let num = std.num.parse_f64(s) catch { _ => fail unsupported(line, "the number `$s` is not supported") }
-        return add(mut p, Node { k: .Num, line, num })
-    }
+    if t == T.Int { return add(mut p, Node { k: .Int, line, s, n }) }
     if t == T.Str { return add(mut p, Node { k: .Str, line, s }) }
-    if t == T.Id {
-        if s == "true" || s == "false" { return add(mut p, Node { k: .Bool, line, n: if s == "true" { 1 } else { 0 } }) }
-        if s == "null" { return add(mut p, Node { k: .Null, line }) }
-        if s == "undefined" { return add(mut p, Node { k: .Undef, line }) }
-        if s == "this" || s == "class" || s == "super" { fail unsupported(line, "`$s` is not supported yet") }
-        if s == "function" {
-            let name = if at(p, "(") { "" } else { word(mut p)? }
-            return fn_rest(mut p, name, line)?
-        }
-        return add(mut p, Node { k: .Id, line, s })
-    }
     if t == T.Op && s == "(" {
-        let e = expr(mut p)?
-        need(mut p, ")")?
-        return e
+        let head = p.head
+        p.head = false
+        let kids: Vec<u64> = []
+        while !eat(mut p, ")") {
+            kids.push(expr(mut p)?)
+            if at(p, "..") || at(p, "..=") {
+                let last = kids.pop() ?? 0
+                kids.push(range(mut p, last, ")")?)
+            }
+            if !eat(mut p, ",") && !at(p, ")") { fail wrong(p) }
+        }
+        p.head = head
+        if kids.len() == 0 { return add(mut p, Node { k: .Unit, line }) }
+        return if kids.len() == 1 { kids[0] } else { add(mut p, Node { k: .Tup, line, kids }) }
     }
     if t == T.Op && s == "[" {
+        let head = p.head
+        p.head = false
         let kids: Vec<u64> = []
-        while !at(p, "]") {
-            let at_line = line_of(p)
-            if at(p, ",") { fail unsupported(at_line, "array holes are not supported") }
-            if eat(mut p, "...") {
-                let a = assign(mut p)?
-                kids.push(add(mut p, Node { k: .Spread, line: at_line, a }))
-            } else {
-                kids.push(assign(mut p)?)
+        while !eat(mut p, "]") {
+            kids.push(expr(mut p)?)
+            if at(p, ";") {
+                // `[x; n]`
+                p.i += 1
+                let b = expr(mut p)?
+                need(mut p, "]")?
+                p.head = head
+                return add(mut p, Node { k: .Arr, line, kids, b })
             }
-            if !eat(mut p, ",") { break }
+            if !eat(mut p, ",") && !at(p, "]") { fail wrong(p) }
         }
-        need(mut p, "]")?
+        p.head = head
         return add(mut p, Node { k: .Arr, line, kids })
     }
-    if t == T.Op && s == "{" {
-        let kids: Vec<u64> = []
-        while !at(p, "}") {
-            kids.push(prop(mut p)?)
-            if !eat(mut p, ",") { break }
+    if t == T.Op && s == "." {
+        let name = word(mut p)?
+        if at(p, "(") && !p.toks[p.i].nl {
+            let kids = args(mut p)?
+            return add(mut p, Node { k: .Dot, line, s: name, kids, n: 1 })
         }
-        need(mut p, "}")?
-        return add(mut p, Node { k: .Obj, line, kids })
+        if at(p, "{") && !p.head && !p.toks[p.i].nl {
+            let r = rec_literal(mut p, name, line)?
+            p.g.nodes[r].k = .Dot
+            p.g.nodes[r].n = 2
+            return r
+        }
+        return add(mut p, Node { k: .Dot, line, s: name })
     }
-    fail unsupported(line, "unexpected `$s`")
-}
-
-priv fn prop(mut p: Parser) -> u64 fails { Fault } {
-    let line = line_of(p)
-    if eat(mut p, "...") {
-        let a = assign(mut p)?
-        return add(mut p, Node { k: .Spread, line, a })
+    if !(t == T.Id) {
+        p.i -= 1
+        fail wrong(p)
     }
-    if eat(mut p, "[") {
-        let b = assign(mut p)?
-        need(mut p, "]")?
-        need(mut p, ":")?
-        let a = assign(mut p)?
-        return add(mut p, Node { k: .Prop, line, a, b })
+    if s == "true" || s == "false" { return add(mut p, Node { k: .Bool, line, n: if s == "true" { 1 } else { 0 } }) }
+    if s == "if" { return if_rest(mut p, line)? }
+    if s == "match" {
+        let a = header(mut p)?
+        let kids = arms(mut p)?
+        return add(mut p, Node { k: .Match, line, a, kids })
     }
-    let t = p.toks[p.i].t
-    let s = p.toks[p.i].s.clone()
-    if t == T.Op || t == T.End { fail unsupported(line, "unexpected `$s` in an object") }
-    p.i += 1
-    if eat(mut p, ":") {
-        let a = assign(mut p)?
-        return add(mut p, Node { k: .Prop, line, s, a })
+    if s == "while" {
+        let a = header(mut p)?
+        let b = block(mut p)?
+        return add(mut p, Node { k: .While, line, a, b })
     }
-    if at(p, "(") {
-        let a = fn_rest(mut p, s, line)?
-        return add(mut p, Node { k: .Prop, line, s, a })
+    if s == "loop" {
+        let kids: Vec<u64> = []
+        if eat(mut p, "(") {
+            while !eat(mut p, ")") {
+                let v = word(mut p)?
+                let c: u64 = 0
+                if eat(mut p, ":") { c = ty(mut p)? }
+                need(mut p, "=")?
+                let b = expr(mut p)?
+                kids.push(add(mut p, Node { k: .Field, line, s: v, a: b, c }))
+                eat(mut p, ",")
+            }
+        }
+        let a = block(mut p)?
+        return add(mut p, Node { k: .Loop, line, a, kids })
     }
-    if !(t == T.Id) || s == "get" || s == "set" { fail unsupported(line, "unexpected `$s` in an object") }
-    let a = add(mut p, Node { k: .Id, line, s: s.clone() })
-    if eat(mut p, "=") {
-        let b = assign(mut p)?
-        a = add(mut p, Node { k: .Assign, line, a, b })
+    if s == "for" {
+        let a = pattern(mut p)?
+        need(mut p, "in")?
+        let b = header(mut p)?
+        let c = block(mut p)?
+        let kids: Vec<u64> = []
+        if eat(mut p, "else") { kids.push(block(mut p)?) }
+        return add(mut p, Node { k: .For, line, a, b, c, kids })
     }
-    add(mut p, Node { k: .Prop, line, s, a })
+    if s == "provide" {
+        // The layers are outside the model: only the body runs.
+        skip_group(mut p)
+        return block(mut p)?
+    }
+    for w in "scope fork race all recur region else in as".split(" ") {
+        if s == w { fail unsupported(line, "`$s` is not supported") }
+    }
+    let e = add(mut p, Node { k: .Id, line, s, ns: p.ns.clone() })
+    try_type_args(mut p)
+    e
 }

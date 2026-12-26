@@ -1,234 +1,134 @@
 namespace tla_blood
 
-/// A JavaScript value. Arrays, objects, sets and maps live in the heap, so two names can
-/// share one object, as they do in JavaScript.
-pub enum V {
-    Undef
-    Null
-    Bool(bool)
-    Num(f64)
-    Str(str)
-    Ref(u64)
-    /// A function node and the scope it closes over.
-    Fn(u64, u64)
-}
-
 @derive(Copy, Eq)
-pub enum H {
-    Arr
-    Obj
-    Set
+pub enum VK {
+    Unit
+    Bool
+    /// `n` holds the bits, sign-extended when the type is signed. `s` is the type, "" for a bare literal.
+    Int
+    Str
+    Tup
+    /// `s` is the full name of the struct, and `kids` its fields in order.
+    Rec
+    /// `s` is the variant's short name.
+    Case
+    Vec
+    /// `ks` holds the keys.
     Map
+    Set
+    /// `n` is a function or closure node, and `t` the scope a closure sees.
+    Fn
 }
 
-/// `keys` names an object's fields, and `ks` holds a map's keys.
-pub struct Cell {
-    pub h: H
-    pub keys: Vec<str>
-    pub ks: Vec<V>
-    pub vals: Vec<V>
+/// A Blood value. Values are trees: ownership means no two names share one.
+pub struct V {
+    pub k: VK
+    pub n: u64 = 0
+    pub t: u64 = 0
+    pub s: str = ""
+    pub ks: Vec<V> = []
+    pub kids: Vec<V> = []
 }
 
-pub struct Scope {
-    pub parent: u64
-    pub names: Vec<str>
-    pub vals: Vec<V>
-    pub consts: Vec<bool>
+pub fn unit() -> V { V { k: .Unit } }
+pub fn boolean(b: bool) -> V { V { k: .Bool, n: if b { 1 } else { 0 } } }
+pub fn int(t: str, n: u64) -> V { V { k: .Int, n, s: t.clone() } }
+pub fn string(move s: str) -> V { V { k: .Str, s: move s } }
+pub fn case(name: str, move kids: Vec<V>) -> V { V { k: .Case, s: name.clone(), kids: move kids } }
+pub fn list(move kids: Vec<V>) -> V { V { k: .Vec, kids: move kids } }
+
+pub fn signed(t: str) -> bool { t == "" || t.starts_with("i") }
+
+pub fn width(t: str) -> u64 {
+    if t == "u8" || t == "i8" { return 8 }
+    if t == "u16" || t == "i16" { return 16 }
+    if t == "u32" || t == "i32" { return 32 }
+    64
 }
 
-/// The running program. `scopes[0]` holds the top-level names.
-pub struct M {
-    pub heap: Vec<Cell>
-    pub scopes: Vec<Scope>
-    pub ret: V
-    pub steps: u64
-    pub depth: u64
+pub fn is_int(t: str) -> bool {
+    for x in "u64 u32 u16 u8 i64 i32 i16 i8".split(" ") { if x == t { return true } }
+    false
 }
 
-pub fn M.new() -> M {
-    M {
-        heap: [],
-        scopes: [Scope { parent: 0, names: [], vals: [], consts: [] }],
-        ret: .Undef,
-        steps: 0,
-        depth: 0,
-    }
+/// Whether `n`, read as a signed number when `t` is signed, fits in `t`.
+pub fn fits(t: str, n: u64) -> bool {
+    let w = width(t)
+    if w == 64 { return true }
+    if !signed(t) { return n < 1 << w }
+    let x = n.to_i64()
+    let top: i64 = 1 << (w - 1).to_i64()
+    x < top && x >= 0 - top
 }
 
-pub fn M.alloc(mut m: M, h: H, move keys: Vec<str>, move ks: Vec<V>, move vals: Vec<V>) -> V {
-    m.heap.push(Cell { h, keys: move keys, ks: move ks, vals: move vals })
-    V.Ref(m.heap.len() - 1)
-}
-
-pub fn M.array(mut m: M, move vals: Vec<V>) -> V { m.alloc(.Arr, [], [], move vals) }
-
-pub fn num_text(x: f64) -> str {
-    if x.is_nan() { return "NaN" }
-    if x > 1.0e300 * 1.0e10 { return "Infinity" }
-    if x < -1.0e300 * 1.0e10 { return "-Infinity" }
-    let i = x.to_i64()
-    if i.to_f64() == x && x < 9.0e15 && x > -9.0e15 { "$i" } else { "$x" }
-}
-
-pub fn truthy(v: V) -> bool {
-    match v {
-        .Undef => false
-        .Null => false
-        .Bool(b) => b
-        .Num(x) => !(x == 0.0 || x.is_nan())
-        .Str(s) => s.len() > 0
-        .Ref(_) => true
-        .Fn(_, _) => true
-    }
+/// Keeps the low bits of `n`, as a conversion to `t` does.
+pub fn wrap(t: str, n: u64) -> u64 {
+    let w = width(t)
+    if w == 64 { return n }
+    let low = n & ((1 << w) - 1)
+    if signed(t) && (low >> (w - 1)) == 1 { low | (std.u64.MAX << w) } else { low }
 }
 
 pub fn same(a: V, b: V) -> bool {
-    match a {
-        .Undef => b is .Undef
-        .Null => b is .Null
-        .Bool(x) => if b is .Bool(y) { x == y } else { false }
-        .Num(x) => if b is .Num(y) { x == y } else { false }
-        .Str(x) => if b is .Str(y) { x == y } else { false }
-        .Ref(x) => if b is .Ref(y) { x == y } else { false }
-        .Fn(x, e) => if b is .Fn(y, f) { x == y && e == f } else { false }
-    }
+    if a.k != b.k || a.kids.len() != b.kids.len() || a.ks.len() != b.ks.len() { return false }
+    if a.k == VK.Int || a.k == VK.Bool || a.k == VK.Fn { return a.n == b.n }
+    if (a.k == VK.Str || a.k == VK.Case) && a.s != b.s { return false }
+    for i in 0..a.ks.len() { if !same(a.ks[i], b.ks[i]) { return false } }
+    for i in 0..a.kids.len() { if !same(a.kids[i], b.kids[i]) { return false } }
+    true
 }
 
-/// The equality `includes`, sets and maps use, where NaN equals itself.
-pub fn same_zero(a: V, b: V) -> bool {
-    if a is .Num(x) && b is .Num(y) && x.is_nan() && y.is_nan() { return true }
-    same(a, b)
-}
-
-pub fn index_of(vals: Vec<V>, v: V) -> Option<u64> {
-    for i in 0..vals.len() {
-        if same_zero(vals[i], v) { return .Some(i) }
-    }
+pub fn find(vals: Vec<V>, v: V) -> Option<u64> {
+    for i in 0..vals.len() { if same(vals[i], v) { return .Some(i) } }
     .None
 }
 
-pub fn key_of(keys: Vec<str>, k: str) -> Option<u64> {
-    for i in 0..keys.len() {
-        if keys[i] == k { return .Some(i) }
+/// Writes `v` so that two values share the text exactly when they are equal.
+pub fn code(v: V, mut out: str) {
+    if v.k == VK.Int || v.k == VK.Bool || v.k == VK.Fn {
+        out.push("${v.n},")
+        return
     }
-    .None
-}
-
-/// Writes `v` in a form two equal states share. A second visit to one object writes `#n`, so
-/// sharing and cycles survive the round trip through `decode`.
-pub fn encode(m: M, v: V, mut seen: Vec<u64>, mut out: str) fails { Fault } {
-    match v {
-        .Undef => out.push("u")
-        .Null => out.push("n")
-        .Bool(b) => out.push(if b { "t" } else { "f" })
-        .Num(x) => out.push("d${num_text(x)};")
-        .Str(s) => put_str(s, mut out)
-        .Fn(_, _) => fail Fault { kind: 2, msg: "a state variable holds a function, which is not supported" }
-        .Ref(r) => {
-            for i in 0..seen.len() {
-                if seen[i] == r {
-                    out.push("#$i;")
-                    return
-                }
-            }
-            seen.push(r)
-            let h = m.heap[r].h
-            let n = m.heap[r].vals.len()
-            out.push(match h { .Arr => "a", .Obj => "o", .Set => "S", .Map => "M" })
-            out.push("$n;")
-            for i in 0..n {
-                if h == H.Obj { put_str(m.heap[r].keys[i], mut out) }
-                if h == H.Map { encode(m, m.heap[r].ks[i], mut seen, mut out)? }
-                encode(m, m.heap[r].vals[i], mut seen, mut out)?
-            }
-        }
+    if v.k == VK.Unit {
+        out.push("u")
+        return
     }
-}
-
-pub fn put_str(s: str, mut out: str) {
-    out.push("s${s.len()};")
-    out.push(s)
-}
-
-/// Reads up to the next `;`.
-priv fn word_at(s: str, mut i: u64) -> str {
-    let start = i
-    while s.byte(i) != ';' { i += 1 }
-    i += 1
-    s[start..i - 1].clone()
-}
-
-priv fn str_at(s: str, mut i: u64) -> str {
-    i += 1
-    let n = std.num.parse_u64(word_at(s, mut i)) ?? 0
-    i += n
-    s[i - n..i].clone()
-}
-
-/// The inverse of `encode`. `seen` lists the heap index of each object read so far.
-pub fn decode(mut m: M, s: str, mut i: u64, mut seen: Vec<u64>) -> V {
-    let c = s.byte(i)
-    if c == 's' { return .Str(str_at(s, mut i)) }
-    i += 1
-    if c == 'u' { return .Undef }
-    if c == 'n' { return .Null }
-    if c == 't' { return .Bool(true) }
-    if c == 'f' { return .Bool(false) }
-    let w = word_at(s, mut i)
-    if c == 'd' {
-        if w == "NaN" { return .Num(0.0 / 0.0) }
-        if w == "Infinity" { return .Num(1.0 / 0.0) }
-        if w == "-Infinity" { return .Num(-1.0 / 0.0) }
-        return .Num(std.num.parse_f64(w) ?? 0.0)
-    }
-    let n = std.num.parse_u64(w) ?? 0
-    if c == '#' { return .Ref(seen[n]) }
-    let h = if c == 'a' { H.Arr } else if c == 'o' { H.Obj } else if c == 'S' { H.Set } else { H.Map }
-    m.alloc(h, [], [], [])
-    let r = m.heap.len() - 1
-    seen.push(r)
-    for _ in 0..n {
-        if h == H.Obj { m.heap[r].keys.push(str_at(s, mut i)) }
-        if h == H.Map {
-            let k = decode(mut m, s, mut i, mut seen)
-            m.heap[r].ks.push(move k)
-        }
-        let v = decode(mut m, s, mut i, mut seen)
-        m.heap[r].vals.push(move v)
-    }
-    .Ref(r)
+    out.push("${v.s.len()}:${v.s}${v.kids.len()}(")
+    for x in v.ks { code(x, mut out) }
+    for x in v.kids { code(x, mut out) }
+    out.push(")")
 }
 
 /// How a value reads in a trace.
-pub fn show(m: M, v: V, depth: u64) -> str {
-    match v {
-        .Undef => "undefined"
-        .Null => "null"
-        .Bool(b) => if b { "true" } else { "false" }
-        .Num(x) => num_text(x)
-        .Str(s) => {
-            let q = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
-            "\"$q\""
-        }
-        .Fn(_, _) => "[function]"
-        .Ref(r) => {
-            if depth > 8 { return "..." }
-            let h = m.heap[r].h
+pub fn show(g: Prog, v: V) -> str {
+    match v.k {
+        .Unit => "()"
+        .Bool => if v.n == 1 { "true" } else { "false" }
+        .Int => if signed(v.s) { "${v.n.to_i64()}" } else if v.n == std.u64.MAX { "u64.MAX" } else { "${v.n}" }
+        .Str => "\"${v.s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\""
+        .Fn => "fn"
+        .Case => if v.kids.len() == 0 { ".${v.s}" } else { ".${v.s}(${join(g, v.kids)})" }
+        .Tup => "(${join(g, v.kids)})"
+        .Vec => "[${join(g, v.kids)}]"
+        .Set => "Set[${join(g, v.kids)}]"
+        .Map => {
             let parts: Vec<str> = []
-            for i in 0..m.heap[r].vals.len() {
-                let x = show(m, m.heap[r].vals[i], depth + 1)
-                if h == H.Obj {
-                    parts.push("${m.heap[r].keys[i]}: $x")
-                } else if h == H.Map {
-                    parts.push("${show(m, m.heap[r].ks[i], depth + 1)} => $x")
-                } else {
-                    parts.push(x)
-                }
+            for i in 0..v.kids.len() { parts.push("${show(g, v.ks[i])}: ${show(g, v.kids[i])}") }
+            "Map{${std.text.join(parts, ", ")}}"
+        }
+        .Rec => {
+            let parts: Vec<str> = []
+            let d = g.defs.lookup(v.s) ?? 0
+            for i in 0..v.kids.len() {
+                if i < g.nodes[d].kids.len() { parts.push("${g.nodes[g.nodes[d].kids[i]].s}: ${show(g, v.kids[i])}") }
             }
-            let body = std.text.join(parts, ", ")
-            if h == H.Arr { return "[$body]" }
-            let open = if h == H.Set { "Set " } else if h == H.Map { "Map " } else { "" }
-            if parts.len() == 0 { "$open{}" } else { "$open{ $body }" }
+            "${last_of(v.s)} { ${std.text.join(parts, ", ")} }"
         }
     }
+}
+
+priv fn join(g: Prog, vals: Vec<V>) -> str {
+    let parts: Vec<str> = []
+    for x in vals { parts.push(show(g, x)) }
+    std.text.join(parts, ", ")
 }

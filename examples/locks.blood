@@ -1,0 +1,20 @@
+/// Two workers take two locks in opposite orders. Run with -checkDeadlock.
+namespace locks
+
+type Id = u64 where self < 2
+
+pub struct Table { left: Option<u64> = .None, right: Option<u64> = .None }
+
+pub fn init() -> Table { Table {} }
+
+pub fn take_left(mut t: Table, who: Id) {
+    if t.left.is_none() && (who == 0 || t.right is .Some(1)) { t.left = .Some(who) }
+}
+
+pub fn take_right(mut t: Table, who: Id) {
+    if t.right.is_none() && (who == 1 || t.left is .Some(0)) { t.right = .Some(who) }
+}
+
+pub fn finish(mut t: Table, who: Id) {
+    if t.left is .Some(a) && t.right is .Some(b) && a == who && b == who { t = Table {} }
+}
