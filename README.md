@@ -29,7 +29,7 @@ FAIL  book(1) traps: integer_overflow: 0 - 1 does not fit in u64 (line 19)
 
 ## Build
 
-You need Blood 0.0.23 and Clang 16 or newer.
+You need Blood 0.0.30 and Clang 16 or newer.
 
 ```sh
 blood test
